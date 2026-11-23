@@ -374,7 +374,7 @@ function createTarGz(entries) {
   }
 }
 
-const regressionTestProjectPrefixes = ['提醒回归项目-', '时区提醒项目-', '布局隔离项目-', '视图范围回归项目-', '多项目回归项目-', 'P2回归项目-'];
+const regressionTestProjectPrefixes = ['提醒回归项目-', '时区提醒项目-', '布局隔离项目-', '视图范围回归项目-', '多项目回归项目-', '强删管理员保护项目-', 'P2回归项目-'];
 // 监控类测试资产会参与每轮采集，失败中断后必须能自动清除，否则会拖慢后续回归。
 const regressionTestAssetPrefixes = [
   '布局Ping-', '布局SNMP-', '布局他项-', '布局冲突', '布局排序', '布局未分配-', '布局非法U-', '布局缺起始U-',
@@ -390,6 +390,13 @@ async function cleanupRegressionArtifacts(cookie) {
   for (const project of projectList) {
     if (!regressionTestProjectPrefixes.some(prefix => String(project.name || '').startsWith(prefix))) continue;
     await request(`/api/projects/${project.id}?force=1`, { method: 'DELETE', headers: { cookie } });
+  }
+  // 强删管理员保护用例的管理员账号会保留（这正是断言点），中断后需按用户名前缀单独清理。
+  const users = await request('/api/users?all=1', { headers: { cookie } });
+  const userList = Array.isArray(users.data?.data) ? users.data.data : [];
+  for (const account of userList) {
+    if (!String(account.username || '').startsWith('force_del_admin_')) continue;
+    await request(`/api/users/${account.id}`, { method: 'DELETE', headers: { cookie } });
   }
   const assets = await request('/api/assets?all=1', { headers: { cookie } });
   const assetList = Array.isArray(assets.data?.data) ? assets.data.data : [];
@@ -2131,6 +2138,28 @@ async function main() {
     body: JSON.stringify({ projectId, assetId, title: '回归无发生时间故障', faultType: '网络中断' })
   });
   assert(incidentWithoutTime.status === 400, '缺少故障发生时间应返回 400');
+  // 已恢复属于闭环状态，服务报告的未闭环故障数只能统计「处理中」等未闭环记录。
+  const resolvedIncident = await request('/api/incidents', {
+    method: 'POST',
+    headers: { cookie, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ projectId, assetId, title: '回归已恢复故障', faultType: '网络中断', severity: '中', slaStatus: '正常', status: '已恢复', occurredAt: new Date().toISOString(), resolution: '已恢复' })
+  });
+  assert(resolvedIncident.status === 201, '创建已恢复故障失败');
+  const openIncident = await request('/api/incidents', {
+    method: 'POST',
+    headers: { cookie, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ projectId, assetId, title: '回归处理中故障', faultType: '网络中断', severity: '中', slaStatus: '正常', status: '处理中', occurredAt: new Date().toISOString() })
+  });
+  assert(openIncident.status === 201, '创建处理中故障失败');
+  const serviceReport = await request(`/api/reports/service/${projectId}?period=month`, { headers: { cookie } });
+  assert(serviceReport.status === 200, '读取服务报告失败');
+  const openStatMatch = /未闭环故障<\/span><strong>(\d+)\s*\/\s*(\d+)</.exec(String(serviceReport.data || ''));
+  assert(openStatMatch, '服务报告应包含未闭环故障统计');
+  assert(Number(openStatMatch[1]) < Number(openStatMatch[2]), '已恢复故障不应计入未闭环故障数');
+  for (const item of [resolvedIncident, openIncident]) {
+    const cleanup = await request(`/api/incidents/${item.data.id}`, { method: 'DELETE', headers: { cookie } });
+    assert(cleanup.status === 200, '清理故障记录失败');
+  }
   const incidentDelete = await request(`/api/incidents/${incident.data.id}`, { method: 'DELETE', headers: { cookie } });
   assert(incidentDelete.status === 200, '删除故障记录失败');
 
@@ -3103,6 +3132,37 @@ async function main() {
     request(`/api/logs/${multiLogSecondary.data.id}`, { method: 'DELETE', headers: { cookie } })
   ]);
   assert(multiLogCleanup.every(item => item.status === 200), '清理多项目汇总日志失败');
+
+  // 强制删除项目必须保留管理员账号：唯一管理员只绑定该项目时，删项目不能把系统管理入口一并删掉。
+  const forceDelProject = await request('/api/projects', {
+    method: 'POST', headers: { cookie, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: `强删管理员保护项目-${lifecycleSuffix}`, customerName: '强删客户' })
+  });
+  assert(forceDelProject.status === 201, '创建强删管理员保护项目失败');
+  const forceDelAdminName = `force_del_admin_${lifecycleSuffix}`;
+  const forceDelAdmin = await request('/api/users', {
+    method: 'POST', headers: { cookie, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      username: forceDelAdminName, password: 'ForceDel1!', role: 'admin', name: '强删保护管理员',
+      projectId: forceDelProject.data.id
+    })
+  });
+  assert(forceDelAdmin.status === 201, `创建强删保护管理员失败: ${JSON.stringify(forceDelAdmin.data)}`);
+  const forceDelAdminLogin = await login(forceDelAdminName, 'ForceDel1!');
+  assert(forceDelAdminLogin.status === 200, '强删保护管理员登录失败');
+  const forceDel = await request(`/api/projects/${forceDelProject.data.id}?force=1`, {
+    method: 'DELETE', headers: { cookie }
+  });
+  assert(forceDel.status === 200, `强制删除项目失败: ${JSON.stringify(forceDel.data)}`);
+  const usersAfterForceDel = await request('/api/users?all=1', { headers: { cookie } });
+  const forceDelAdminAfter = (usersAfterForceDel.data.data || []).find(item => item.username === forceDelAdminName);
+  assert(forceDelAdminAfter, '强制删除项目不应删除绑定该项目的管理员账号');
+  assert(!forceDelAdminAfter.projectId && !(forceDelAdminAfter.projectIds || []).length, '强制删除项目后管理员项目归属应被解除');
+  const forceDelSession = await request('/api/session', { headers: { cookie: forceDelAdminLogin.cookie } });
+  assert(forceDelSession.status === 200 && forceDelSession.data.user && forceDelSession.data.user.role === 'admin',
+    '强制删除项目后管理员会话应保持有效');
+  const forceDelAdminCleanup = await request(`/api/users/${forceDelAdmin.data.id}`, { method: 'DELETE', headers: { cookie } });
+  assert(forceDelAdminCleanup.status === 200, `清理强删保护管理员失败: ${JSON.stringify(forceDelAdminCleanup.data)}`);
 
   // 资产全生命周期：借出 → 归还 → 调拨 → 报废，以及盘点差异。
   const lifecycleAsset = await request('/api/assets', {

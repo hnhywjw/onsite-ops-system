@@ -192,6 +192,11 @@ function shouldInjectDbWriteFailure() {
 }
 const allowedUserRoles = ['admin', 'engineer', 'viewer', 'auditor', 'customer'];
 const incidentStatusOptions = ['处理中', '已恢复', '已关闭'];
+// 与前端 isIncidentResolved 保持一致：已恢复、已关闭及历史数据中的「已解决」都视为闭环，
+// 避免报表的未闭环故障数与故障指标汇总口径不一致。
+function isIncidentResolved(status) {
+  return ['已恢复', '已关闭', '已解决'].includes(String(status || ''));
+}
 const incidentSlaStatusOptions = ['正常', '预警', '超时'];
 const incidentSeverityOptions = ['低', '中', '高'];
 const ticketStatusOptions = ['待接单', '处理中', '待客户确认', '已完成', '已关闭'];
@@ -8487,7 +8492,7 @@ function buildWorkloadMetrics(db, filters = {}) {
   const changeCount = db.changeRecords.filter(item => matches(item.projectId, item.createdBy, item.createdAt)).length;
   const knowledgeCount = db.knowledgeBase.filter(item => matches(item.projectId || (db.users.find(user => user.id === item.createdBy)?.projectId || ''), item.createdBy, item.createdAt)).length;
   const documentCount = db.documents.filter(item => matches(item.projectId, item.createdBy, item.createdAt)).length;
-  const resolvedIncidentCount = db.incidentRecords.filter(item => matches(item.projectId, item.createdBy, item.occurredAt || item.createdAt) && ['已关闭', '已恢复'].includes(String(item.status || ''))).length;
+  const resolvedIncidentCount = db.incidentRecords.filter(item => matches(item.projectId, item.createdBy, item.occurredAt || item.createdAt) && isIncidentResolved(item.status)).length;
   const workloadCategories = summarizeWorkloadCategories(logs);
   return normalizeWorkMetricsSnapshot({
     logCount: logs.length,
@@ -9716,7 +9721,7 @@ function summarizeReportTickets(tickets, atMs = Date.now()) {
 
 function summarizeReportIncidents(incidents) {
   const list = incidents || [];
-  const closed = list.filter(item => ['已恢复', '已关闭', '已解决'].includes(item.status));
+  const closed = list.filter(item => isIncidentResolved(item.status));
   const overdue = list.filter(item => item.slaStatus === '超时').length;
   return {
     total: list.length,
@@ -9827,7 +9832,7 @@ function buildReportInsights(report) {
   (tickets.overdue ? [{ label: `超时工单 ${tickets.overdue} 单`, detail: (report.tickets || []).filter(item => resolveTicketSlaStatus(item) === '超时').map(item => `${item.ticketNo || item.title}（${item.priority || '-'}）`).join('、') }] : [])
     .forEach(item => risks.push(item));
   if (incidents.open) {
-    risks.push({ label: `未闭环故障 ${incidents.open} 起`, detail: (report.incidents || []).filter(item => !['已恢复', '已关闭', '已解决'].includes(item.status)).map(item => item.title).join('、') });
+    risks.push({ label: `未闭环故障 ${incidents.open} 起`, detail: (report.incidents || []).filter(item => !isIncidentResolved(item.status)).map(item => item.title).join('、') });
   }
   if (inspections.abnormal) {
     risks.push({ label: `巡检异常 ${inspections.abnormal} 次`, detail: (report.executions || []).filter(item => item.result === '异常').map(item => item.issue || item.planId || '异常待复核').join('、') });
@@ -9909,7 +9914,7 @@ function buildOperationalReportData(db, scope, targetId, period, viewer) {
       sparePartStock,
       abnormalInspectionCount: executions.filter(item => item.result === '异常').length,
       normalInspectionCount: executions.filter(item => item.result === '正常').length,
-      openIncidentCount: incidents.filter(item => item.status !== '已关闭' && item.status !== '已解决').length,
+      openIncidentCount: incidents.filter(item => !isIncidentResolved(item.status)).length,
       projectStateSummary: `资产 ${assets.length} 项，巡检计划 ${plans.length} 个，资料 ${documents.length} 份，备件 ${spareParts.length} 类 / 库存 ${sparePartStock} 件。`,
       periodOutputSummary: `本周期产出日志 ${logs.length} 条、工时 ${totalHours} 小时、巡检 ${executions.length} 次、变更 ${changes.length} 条、故障 ${incidents.length} 条、知识 ${kb.length} 条。`
     };
@@ -9954,7 +9959,7 @@ function buildOperationalReportData(db, scope, targetId, period, viewer) {
     sparePartStock,
     abnormalInspectionCount: allExecutions.filter(item => item.result === '异常').length,
     normalInspectionCount: allExecutions.filter(item => item.result === '正常').length,
-    openIncidentCount: allIncidents.filter(item => item.status !== '已关闭' && item.status !== '已解决').length,
+    openIncidentCount: allIncidents.filter(item => !isIncidentResolved(item.status)).length,
     projectStateSummary: `资产 ${allAssets.length} 项，巡检计划 ${allPlans.length} 个，资料 ${allDocuments.length} 份，备件 ${allSpareParts.length} 类 / 库存 ${sparePartStock} 件。`,
     periodOutputSummary: `本周期产出日志 ${allLogs.length} 条、工时 ${totalHours} 小时、巡检 ${allExecutions.length} 次、变更 ${allChanges.length} 条、故障 ${allIncidents.length} 条、知识 ${allKb.length} 条。`
   }, viewer);
@@ -9991,7 +9996,7 @@ function buildOperationalReportData(db, scope, targetId, period, viewer) {
   report.sparePartStock = report.spareParts.reduce((sum, item) => sum + Number(item.quantity ?? item.stock ?? 0), 0);
   report.abnormalInspectionCount = report.executions.filter(item => item.result === '异常').length;
   report.normalInspectionCount = report.executions.filter(item => item.result === '正常').length;
-  report.openIncidentCount = report.incidents.filter(item => item.status !== '已关闭' && item.status !== '已解决').length;
+  report.openIncidentCount = report.incidents.filter(item => !isIncidentResolved(item.status)).length;
   report.ticketMetrics = summarizeReportTickets(report.tickets);
   report.incidentMetrics = summarizeReportIncidents(report.incidents);
   report.inspectionMetrics = summarizeReportInspections(report.executions);
@@ -12541,16 +12546,17 @@ const requestHandler = async (req, res) => {
       if (force) {
         // 管理员强制删除：先级联清理该项目下的全部业务数据与人员，再删除项目，便于清理历史残留项目。
         // 多项目工程师只解除当前项目归属；仅主项目只剩这一个项目时才随项目删除账号。
+        // 管理员账号始终保留：删除项目不应让系统失去可管理入口（尤其是唯一管理员只绑定该项目时）。
         const removedUserIds = [];
         for (const account of db.users || []) {
           if (!userHasProject(account, projectId)) continue;
           const remaining = userProjectIds(account).filter(id => id !== projectId);
-          if (!remaining.length) {
+          if (!remaining.length && account.role !== 'admin') {
             removedUserIds.push(account.id);
             continue;
           }
           account.projectIds = remaining;
-          account.projectId = remaining.includes(account.projectId) ? account.projectId : remaining[0];
+          account.projectId = remaining.includes(account.projectId) ? account.projectId : (remaining[0] || '');
         }
         const projectAssetIds = new Set((db.assets || []).filter(item => item.projectId === projectId).map(item => item.id));
         const projectDocumentIds = (db.documents || []).filter(item => item.projectId === projectId).map(item => item.id);
