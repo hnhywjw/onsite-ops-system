@@ -97,6 +97,7 @@ Agent 在任务执行过程中发现的条目应遵循以下格式：
   - 删除业务实体必须用 `removeNotificationsBySource(db, sourceType, sourceId)` 清理通知；所有实体通知都要打 `sourceType`/`sourceId`（`aiInspectionTask`、`configBackupPlan`、`inspectionPlan`、`asset`、`sparePart`、`changeRecord`、`approval`、`incident`、`workReport`）。
   - 智能巡检对象删除先收集其任务与配置备份计划 ID，再分别清理通知；资产删除（含 `?cascade=1`）清理 `asset` 及其派生通知；备件删除清理 `sparePart` 通知。
   - 强制删除项目（`?force=1`）级联清理 `assetRelations`（按资产 ID）并失效拓扑/流量运行时状态，落库后清理资料附件目录。
+  - 强制删除项目只解除人员项目归属，管理员账号与在线会话始终保留；避免唯一管理员只绑定该项目时删除项目导致系统失去管理入口。仅当非管理员账号不再有归属项目时才随项目删除。
   - 历史通知缺少来源标记时运行 `node scripts/backfill-notification-sources.js`（或 `POST /api/system/backfill-notification-sources`）按内容回填，脚本幂等。
 
 [周期计划时间校验与父记录改项目级联]
