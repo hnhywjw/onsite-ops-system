@@ -3367,6 +3367,19 @@ async function main() {
       body: JSON.stringify({ name: '缺收件人', type: 'email', smtpHost: '127.0.0.1', smtpPort: '2525', fromAddress: 'ops@example.com', toAddresses: [], events: ['monitor-alert'] })
     });
     assert(badEmailChannel.status === 400, '邮件通道缺少收件人应返回 400');
+    const injectedEmailChannel = await request('/api/notification-channels', {
+      method: 'POST', headers: { cookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'SMTP 注入通道',
+        type: 'email',
+        smtpHost: '127.0.0.1',
+        smtpPort: '2525',
+        fromAddress: 'ops@example.com>\r\nRCPT TO:<evil@example.com',
+        toAddresses: ['ops@example.com\r\nRCPT TO:<evil@example.com>'],
+        events: ['monitor-alert']
+      })
+    });
+    assert(injectedEmailChannel.status === 400, '包含换行命令注入的邮箱地址应返回 400');
     const createChannel = await request('/api/notification-channels', {
       method: 'POST', headers: { cookie, 'Content-Type': 'application/json' },
       body: JSON.stringify({

@@ -6551,6 +6551,8 @@ function normalizeNotificationChannelInput(body, previous = null) {
     channel.smtpPort = String(port);
     if (!channel.fromAddress) return { error: '请填写发件人地址' };
     if (!channel.toAddresses.length) return { error: '请填写至少一个收件人地址' };
+    if (!isValidEmailAddress(channel.fromAddress)) return { error: '发件人地址格式无效' };
+    if (channel.toAddresses.some(address => !isValidEmailAddress(address))) return { error: '收件人地址格式无效' };
     channel.webhookUrl = '';
   }
   return { channel };
@@ -6702,12 +6704,21 @@ function createSmtpReader(socket) {
 }
 
 function smtpCommand(socket, reader, command, expect = [250]) {
+  // 命令里出现换行会被 SMTP 服务器拆成多条命令，必须在此拦截，避免参数拼接造成命令注入。
+  if (/[\r\n]/.test(String(command))) throw new Error('SMTP 命令包含非法字符');
   socket.write(`${command}\r\n`);
   return reader.read().then(line => {
     const code = Number(line.slice(0, 3));
     if (!expect.includes(code)) throw new Error(`SMTP 拒绝 ${command.split(' ')[0]}: ${line}`);
     return line;
   });
+}
+
+function isValidEmailAddress(value) {
+  const text = String(value ?? '').trim();
+  if (!text || text.length > 254) return false;
+  // 邮箱会拼进 MAIL FROM/RCPT TO 命令，禁止空白、尖括号、引号、逗号等可改变命令结构的字符。
+  return /^[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$/.test(text);
 }
 
 function encodeSmtpHeader(value) {
@@ -6743,6 +6754,11 @@ function connectSmtpSocket(host, port, secure, address) {
 
 async function deliverEmailNotification(channel, notification) {
   const port = Number(channel.smtpPort || (channel.smtpSecure ? 465 : 587));
+  // 历史通道可能保存了未校验的地址，投递前再兜底一次，避免脏数据拼进 SMTP 命令。
+  if (!isValidEmailAddress(channel.fromAddress)) throw new Error('发件人地址格式无效');
+  const recipients = Array.isArray(channel.toAddresses) ? channel.toAddresses : [];
+  if (!recipients.length) throw new Error('未配置收件人地址');
+  if (recipients.some(address => !isValidEmailAddress(address))) throw new Error('收件人地址格式无效');
   const verdict = await resolveMonitorTargetAddress(channel.smtpHost);
   if (!verdict.ok) throw new Error(verdict.message);
   let socket = await connectSmtpSocket(channel.smtpHost, port, channel.smtpSecure === true, verdict.address);
