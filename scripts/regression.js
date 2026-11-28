@@ -4229,6 +4229,12 @@ async function main() {
   assert(typeof p2ServiceReport.data === 'string' && p2ServiceReport.data.includes('服务报告') && p2ServiceReport.data.includes('P2客户'), '服务报告内容不完整');
   assert(p2ServiceReport.data.includes('服务结论摘要') && p2ServiceReport.data.includes('工单 SLA 达标率'), '服务报告缺少结论摘要或 SLA 指标');
   assert(p2ServiceReport.data.includes('故障与闭环情况') && p2ServiceReport.data.includes('低库存备件'), '服务报告缺少故障闭环或低库存分区');
+  // 报告页自身 CSP 为 script-src 'self'，按钮必须走 nonce 脚本；内联 onclick 会被浏览器拦截。
+  const serviceReportCsp = String(p2ServiceReport.headers['content-security-policy'] || '');
+  const serviceReportNonceMatch = serviceReportCsp.match(/'nonce-([^']+)'/);
+  assert(serviceReportNonceMatch, '服务报告响应应下发 CSP nonce');
+  assert(p2ServiceReport.data.includes(`nonce="${serviceReportNonceMatch[1]}"`), '服务报告内联脚本应携带响应 nonce');
+  assert(!/on(?:click|change|submit|load)=/.test(p2ServiceReport.data), '服务报告不应依赖被 CSP 拦截的内联事件处理器');
   const p2Signoff = await request(`/api/reports/service/${encodeURIComponent(p2ProjectId)}/signoff`, {
     method: 'POST', headers: { cookie: p2EngineerCookie, 'Content-Type': 'application/json' },
     body: JSON.stringify({ period: 'month' })

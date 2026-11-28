@@ -10618,8 +10618,8 @@ function buildServiceReportHtml(db, projectId, filters, viewer, signoff = null) 
 </head>
 <body>
   <div class="toolbar">
-    <button type="button" onclick="window.print()">打印 / 另存 PDF</button>
-    <button type="button" class="ghost" onclick="history.back()">返回</button>
+    <button type="button" id="serviceReportPrintBtn">打印 / 另存 PDF</button>
+    <button type="button" class="ghost" id="serviceReportBackBtn">返回</button>
   </div>
   <div class="sheet">
     <div class="head">
@@ -10679,6 +10679,10 @@ function buildServiceReportHtml(db, projectId, filters, viewer, signoff = null) 
       <div>客户方确认：${signoff && signoff.status === 'signed' ? escapeHtml(signoff.signedByName || '____________________') : '____________________'}</div>
     </div>
   </div>
+  <script nonce="__CSP_NONCE__">
+    document.getElementById('serviceReportPrintBtn').addEventListener('click', () => window.print());
+    document.getElementById('serviceReportBackBtn').addEventListener('click', () => history.back());
+  </script>
 </body>
 </html>`;
 }
@@ -18403,16 +18407,18 @@ const requestHandler = async (req, res) => {
         if (!signoff) return json(res, 404, { message: '签收记录不存在' });
         const frozen = buildServiceReportHtml(db, projectId, {}, user, signoff);
         if (!frozen) return json(res, 404, { message: '项目不存在' });
-        res.writeHead(200, buildSecurityHeaders({ 'Content-Type': 'text/html; charset=utf-8' }));
-        return res.end(frozen);
+        const nonce = createNonce();
+        res.writeHead(200, buildSecurityHeaders({ 'Content-Type': 'text/html; charset=utf-8' }, nonce));
+        return res.end(frozen.split('__CSP_NONCE__').join(nonce));
       }
       const period = String(reqUrl.searchParams.get('period') || 'month');
       const startDate = String(reqUrl.searchParams.get('startDate') || '');
       const endDate = String(reqUrl.searchParams.get('endDate') || '');
       const content = buildServiceReportHtml(db, projectId, { period, startDate, endDate }, user);
       if (!content) return json(res, 404, { message: '项目不存在' });
-      res.writeHead(200, buildSecurityHeaders({ 'Content-Type': 'text/html; charset=utf-8' }));
-      return res.end(content);
+      const nonce = createNonce();
+      res.writeHead(200, buildSecurityHeaders({ 'Content-Type': 'text/html; charset=utf-8' }, nonce));
+      return res.end(content.split('__CSP_NONCE__').join(nonce));
     }
 
     if (req.method === 'GET' && pathname === '/api/report-signoffs') {
