@@ -196,8 +196,13 @@
 - `GET /api/monitor/alerts`
   - 支持 `projectId`、`assetId`、`metric`、`status=open` 筛选，返回 `openCount`。
 - `POST /api/monitor/alerts/:id/acknowledge`、`POST /api/monitor/alerts/:id/resolve`、`POST /api/monitor/alerts/:id/silence`
+- `POST /api/monitor/alerts/:id/ticket`
+  - 锁内去重：同一告警重复转工单返回 409；工单 `sourceType` 为 `monitorAlert`，回写 `alert.ticketId`/`ticketNo`。
 - `GET|POST /api/monitor/maintenance-windows`
 - `PUT|DELETE /api/monitor/maintenance-windows/:id`
+- 被动接收：系统设置 `monitorTrapEnabled`/`monitorTrapPort`（默认 UDP 162）、`monitorSyslogEnabled`/`monitorSyslogPort`（默认 UDP 514）。
+  - 设备上报按源 IP 匹配已启用监控的资产，生成 `metric=trap|syslog` 告警并走 `monitor-alert` 通知链路。
+  - Syslog 仅接收 severity ≤ 4（warning）的报文；Trap 优先归属 SNMP 资产，同地址多资产取最新创建者。
 
 ### 全局搜索与服务报告
 

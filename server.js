@@ -54,6 +54,8 @@ const defaultMonitorMemoryThreshold = 90;
 const defaultMonitorDiskThreshold = 90;
 const defaultMonitorAlertEscalateMinutes = 30;
 const defaultServiceReportAutoPushHour = -1;
+const defaultMonitorTrapPort = 162;
+const defaultMonitorSyslogPort = 514;
 const auditArchiveRetentionDays = parseInt(process.env.AUDIT_ARCHIVE_RETENTION_DAYS, 10) || 180;
 const notificationArchiveRetentionDays = parseInt(process.env.NOTIFICATION_ARCHIVE_RETENTION_DAYS, 10) || 180;
 const localBackupRetentionDays = parseInt(process.env.LOCAL_BACKUP_RETENTION_DAYS, 10) || 180;
@@ -254,7 +256,7 @@ const notificationEventGroups = {
   'monitor-alert': 'monitor-alert',
   'manual': 'manual'
 };
-const MONITOR_ALERT_METRICS = ['availability', 'cpu', 'memory', 'disk'];
+const MONITOR_ALERT_METRICS = ['availability', 'cpu', 'memory', 'disk', 'trap', 'syslog'];
 const upgradeSigningKeyEnv = String(process.env.UPGRADE_SIGNING_KEY || '').trim();
 const allowedBackupCommands = (process.env.CONFIG_BACKUP_ALLOWED_COMMANDS || 'show running-config,show startup-config,display current-configuration,cat /etc/os-release')
   .split(',')
@@ -1120,6 +1122,8 @@ function normalizeSystemConfig(rawSystemConfig = {}) {
   const monitorDiskThreshold = Number(rawSystemConfig.monitorDiskThreshold);
   const monitorAlertEscalateMinutes = Number(rawSystemConfig.monitorAlertEscalateMinutes);
   const serviceReportAutoPushHour = Number(rawSystemConfig.serviceReportAutoPushHour);
+  const monitorTrapPort = Number(rawSystemConfig.monitorTrapPort);
+  const monitorSyslogPort = Number(rawSystemConfig.monitorSyslogPort);
   return {
     webIdleLogoutMinutes: Number.isFinite(webIdleLogoutMinutes)
       ? Math.min(1440, Math.max(1, Math.round(webIdleLogoutMinutes)))
@@ -1162,6 +1166,11 @@ function normalizeSystemConfig(rawSystemConfig = {}) {
     monitorAlertEscalateMinutes: Number.isFinite(monitorAlertEscalateMinutes) ? Math.min(1440, Math.max(0, Math.round(monitorAlertEscalateMinutes))) : defaultMonitorAlertEscalateMinutes,
     // 服务报告自动推送：每周期在该小时（本地时区）自动发起签收，-1 表示关闭。
     serviceReportAutoPushHour: Number.isFinite(serviceReportAutoPushHour) ? Math.min(23, Math.max(-1, Math.round(serviceReportAutoPushHour))) : defaultServiceReportAutoPushHour,
+    // 被动采集：接收设备主动上报的 SNMP Trap 与 Syslog，按源地址匹配资产后生成告警。
+    monitorTrapEnabled: rawSystemConfig.monitorTrapEnabled === true || rawSystemConfig.monitorTrapEnabled === 'true',
+    monitorTrapPort: Number.isFinite(monitorTrapPort) ? Math.min(65535, Math.max(1, Math.round(monitorTrapPort))) : defaultMonitorTrapPort,
+    monitorSyslogEnabled: rawSystemConfig.monitorSyslogEnabled === true || rawSystemConfig.monitorSyslogEnabled === 'true',
+    monitorSyslogPort: Number.isFinite(monitorSyslogPort) ? Math.min(65535, Math.max(1, Math.round(monitorSyslogPort))) : defaultMonitorSyslogPort,
     monitorTargetAllowlist: String(rawSystemConfig.monitorTargetAllowlist || '').trim().slice(0, 4096),
     ssoAutoApproveAllowlist: String(rawSystemConfig.ssoAutoApproveAllowlist || '').trim().slice(0, 4096),
     ssoDefaultProjectId: String(rawSystemConfig.ssoDefaultProjectId || '').trim()
@@ -18427,7 +18436,7 @@ const requestHandler = async (req, res) => {
       const user = requireAdmin(req, res, db);
       if (!user) return;
       const body = await readBody(req);
-      const allowedKeys = ['webIdleLogoutMinutes', 'httpsLoginEnabled', 'httpsPort', 'allowRegistration', 'httpLoginDisabled', 'loginRateLimitMaxAttempts', 'loginRateLimitWindowMinutes', 'loginRateLimitLockMinutes', 'timezoneOffset', 'dailyReportReminderHour', 'weeklyReportReminderDays', 'monthlyReportReminderDays', 'dailyLowHoursThreshold', 'dailyHighHoursThreshold', 'noLogStreakDays', 'projectInactiveDays', 'monitorSampleIntervalMinutes', 'monitorHistoryRetentionDays', 'monitorConsecutiveFailures', 'monitorCpuThreshold', 'monitorMemoryThreshold', 'monitorDiskThreshold', 'monitorAlertEscalateMinutes', 'serviceReportAutoPushHour', 'monitorTargetAllowlist', 'ssoAutoApproveAllowlist', 'ssoDefaultProjectId'];
+      const allowedKeys = ['webIdleLogoutMinutes', 'httpsLoginEnabled', 'httpsPort', 'allowRegistration', 'httpLoginDisabled', 'loginRateLimitMaxAttempts', 'loginRateLimitWindowMinutes', 'loginRateLimitLockMinutes', 'timezoneOffset', 'dailyReportReminderHour', 'weeklyReportReminderDays', 'monthlyReportReminderDays', 'dailyLowHoursThreshold', 'dailyHighHoursThreshold', 'noLogStreakDays', 'projectInactiveDays', 'monitorSampleIntervalMinutes', 'monitorHistoryRetentionDays', 'monitorConsecutiveFailures', 'monitorCpuThreshold', 'monitorMemoryThreshold', 'monitorDiskThreshold', 'monitorAlertEscalateMinutes', 'serviceReportAutoPushHour', 'monitorTrapEnabled', 'monitorTrapPort', 'monitorSyslogEnabled', 'monitorSyslogPort', 'monitorTargetAllowlist', 'ssoAutoApproveAllowlist', 'ssoDefaultProjectId'];
       const safeBody = {};
       for (const key of allowedKeys) {
         if (body[key] !== undefined) safeBody[key] = body[key];
@@ -18453,6 +18462,7 @@ const requestHandler = async (req, res) => {
       db.systemConfig = nextConfig;
       systemTimezoneOffsetMinutes = nextConfig.timezoneOffset;
       refreshMonitorTargetPolicy(nextConfig);
+      startPassiveMonitorListeners(nextConfig);
       if (httpsChanged) {
         try {
           await applyHttpsServerConfig(nextConfig);
@@ -18461,6 +18471,7 @@ const requestHandler = async (req, res) => {
           db.systemConfig = previousConfig;
           systemTimezoneOffsetMinutes = previousConfig.timezoneOffset;
           refreshMonitorTargetPolicy(previousConfig);
+          startPassiveMonitorListeners(previousConfig);
           return json(res, 500, { message: `HTTPS 设置未生效：${error.message}` });
         }
       }
@@ -19597,6 +19608,8 @@ server.listen(port, () => {
 async function initializeRuntimeServices() {
   try {
     const db = await readDb();
+    // 被动接收不依赖 HTTPS 配置，先于证书初始化启动，避免 HTTPS 失败连带停掉 Trap/Syslog。
+    startPassiveMonitorListeners(db.systemConfig || {});
     await applyHttpsServerConfig(db.systemConfig || {});
   } catch (error) {
     httpsServerStatus = {
@@ -20007,6 +20020,8 @@ function findOpenMonitorAlert(db, assetId, metric) {
 
 function monitorAlertTitle(asset, metric, level) {
   if (metric === 'availability') return `${level === 'error' ? '设备离线' : '设备离线告警'}: ${asset.name || asset.id}`;
+  if (metric === 'trap') return `SNMP Trap: ${asset.name || asset.id}`;
+  if (metric === 'syslog') return `Syslog 告警: ${asset.name || asset.id}`;
   const label = metric === 'cpu' ? 'CPU 使用率' : metric === 'memory' ? '内存使用率' : '磁盘使用率';
   return `${label}超过阈值: ${asset.name || asset.id}`;
 }
@@ -20021,7 +20036,7 @@ function fireMonitorAlert(db, asset, metric, options = {}) {
   const at = options.at || now();
   const atMs = Date.parse(at);
   const level = options.level || 'warning';
-  const title = monitorAlertTitle(asset, metric, level);
+  const title = options.title || monitorAlertTitle(asset, metric, level);
   const content = options.content || monitorAlertContent(asset, metric, options.value);
   const maintenanceWindow = (db.monitorMaintenanceWindows || []).find(item => isMaintenanceActive(item, asset, atMs));
   const existing = findOpenMonitorAlert(db, asset.id, metric);
@@ -20133,7 +20148,8 @@ function publishMonitorAlertEvents(db, events) {
         assetId: event.alert.assetId,
         assetName: event.alert.assetName,
         metric: event.alert.metric,
-        monitorStatus: 'offline',
+        // Trap/Syslog 是设备上报的事件，不代表连通性变化，避免把拓扑节点误标为离线。
+        monitorStatus: event.alert.metric === 'trap' || event.alert.metric === 'syslog' ? 'alert' : 'offline',
         title: event.alert.title,
         message: event.alert.content
       });
@@ -20192,11 +20208,146 @@ function publishMonitorAlertEscalations(db, alerts) {
       assetId: alert.assetId,
       assetName: alert.assetName,
       metric: alert.metric,
-      monitorStatus: 'offline',
+      monitorStatus: alert.metric === 'trap' || alert.metric === 'syslog' ? 'alert' : 'offline',
       title: `告警升级: ${alert.assetName || alert.assetId}`,
       message: alert.title,
       escalated: true
     });
+  }
+}
+
+// 被动告警来源：设备主动上送的 SNMP Trap 与 Syslog 按源地址匹配到资产，
+// 复用主动探测的告警生命周期与通知链路，避免维护两套告警模型。
+function normalizePassiveSourceAddress(address) {
+  return String(address || '').trim().replace(/^::ffff:/i, '');
+}
+
+function findAssetByPassiveSource(db, address, metric) {
+  const source = normalizePassiveSourceAddress(address);
+  if (!source) return null;
+  const candidates = (db.assets || []).filter(asset => asset.monitorEnabled
+    && normalizePassiveSourceAddress(asset.monitorHost) === source);
+  if (!candidates.length) return null;
+  // 同一地址可能被多台资产共用（NAT、网关、多网卡），Trap 优先归到 SNMP 资产，
+  // 再按创建时间取最新一条，保证匹配结果稳定可预期。
+  if (metric === 'trap') {
+    const snmpCandidates = candidates.filter(asset => asset.monitorType === 'snmp');
+    if (snmpCandidates.length) return newestAsset(snmpCandidates);
+  }
+  return newestAsset(candidates);
+}
+
+function newestAsset(assets) {
+  return assets.slice().sort((a, b) => {
+    const aMs = Date.parse(a.createdAt || '') || 0;
+    const bMs = Date.parse(b.createdAt || '') || 0;
+    return bMs - aMs;
+  })[0] || null;
+}
+
+function truncatePassiveText(value, max = 200) {
+  const text = String(value == null ? '' : value).replace(/\s+/g, ' ').trim();
+  return text.length > max ? `${text.slice(0, max)}…` : text;
+}
+
+function ingestPassiveMonitorEvent(metric, source, rawMessage, options = {}) {
+  const level = options.level === 'error' ? 'error' : 'warning';
+  const sourceText = truncatePassiveText(source, 64);
+  return withDbMutationLock(async () => {
+    const db = await readDb();
+    const asset = findAssetByPassiveSource(db, source, metric);
+    if (!asset) return { matched: false };
+    // 维护窗口与静默沿用主动告警判定，避免计划维护期间被动上报刷屏。
+    const at = now();
+    const fired = fireMonitorAlert(db, asset, metric, {
+      at,
+      level,
+      title: metric === 'trap'
+        ? `SNMP Trap: ${asset.name || asset.id}`
+        : `Syslog 告警: ${asset.name || asset.id}`,
+      content: `${options.summary || (metric === 'trap' ? '收到 SNMP Trap' : '收到 Syslog 告警')}（来源 ${sourceText}）：${truncatePassiveText(rawMessage, 300)}`
+    });
+    publishMonitorAlertEvents(db, [fired]);
+    await writeDb(db, { replaceCollections: ['monitorAlerts', 'notifications'] });
+    return { matched: true, created: fired.created, alertId: fired.alert && fired.alert.id };
+  });
+}
+
+function parseSyslogSeverity(buffer) {
+  const text = buffer.toString('utf8', 0, Math.min(buffer.length, 512));
+  const match = /^<(\d{1,3})>/.exec(text);
+  if (!match) return { severity: 5, text };
+  const pri = Number(match[1]);
+  return { severity: pri % 8, text: text.replace(/^<\d{1,3}>/, '') };
+}
+
+const passiveMonitorListeners = { trap: null, syslog: null, signature: '' };
+
+function closePassiveMonitorListeners() {
+  if (passiveMonitorListeners.trap) {
+    try { passiveMonitorListeners.trap.close(); } catch (_) {}
+    passiveMonitorListeners.trap = null;
+  }
+  if (passiveMonitorListeners.syslog) {
+    try { passiveMonitorListeners.syslog.close(); } catch (_) {}
+    passiveMonitorListeners.syslog = null;
+  }
+  passiveMonitorListeners.signature = '';
+}
+
+function startPassiveMonitorListeners(config = {}) {
+  const normalized = normalizeSystemConfig(config || {});
+  const signature = [
+    normalized.monitorTrapEnabled ? 1 : 0, normalized.monitorTrapPort,
+    normalized.monitorSyslogEnabled ? 1 : 0, normalized.monitorSyslogPort
+  ].join(':');
+  if (signature === passiveMonitorListeners.signature) return;
+  closePassiveMonitorListeners();
+  passiveMonitorListeners.signature = signature;
+  if (normalized.monitorTrapEnabled) {
+    const snmp = loadNetSnmp();
+    if (!snmp || typeof snmp.createReceiver !== 'function') {
+      console.error('SNMP Trap receiver unavailable: net-snmp not loaded');
+    } else {
+      try {
+        passiveMonitorListeners.trap = snmp.createReceiver(
+          { port: normalized.monitorTrapPort, transport: 'udp4', disableAuthorization: true },
+          (error, data) => {
+            if (error || !data || !data.rinfo) return;
+            const varbinds = (data.pdu && data.pdu.varbinds) || [];
+            const detail = varbinds.map(vb => `${vb.oid}=${truncatePassiveText(vb.value, 80)}`).join('; ');
+            const trapOid = varbinds.find(vb => vb.oid === '1.3.6.1.6.3.1.1.4.1.0');
+            ingestPassiveMonitorEvent('trap', data.rinfo.address, detail || '空 Trap', {
+              level: 'warning',
+              summary: trapOid ? `Trap OID ${trapOid.value}` : '收到 SNMP Trap'
+            }).catch(error => logStorageFailure('SNMP trap ingest failed', error));
+          }
+        );
+        console.error(`SNMP Trap receiver listening on UDP ${normalized.monitorTrapPort}`);
+      } catch (error) {
+        console.error(`SNMP Trap receiver start failed: ${error.message}`);
+      }
+    }
+  }
+  if (normalized.monitorSyslogEnabled) {
+    try {
+      const socket = dgram.createSocket('udp4');
+      socket.on('error', error => console.error(`Syslog receiver error: ${error.message}`));
+      socket.on('message', (message, rinfo) => {
+        const parsed = parseSyslogSeverity(message);
+        if (parsed.severity > 4) return;
+        ingestPassiveMonitorEvent('syslog', rinfo.address, parsed.text || '空 Syslog', {
+          level: parsed.severity <= 3 ? 'error' : 'warning',
+          summary: `Syslog 严重级别 ${parsed.severity}`
+        }).catch(error => logStorageFailure('Syslog ingest failed', error));
+      });
+      socket.bind(normalized.monitorSyslogPort, () => {
+        console.error(`Syslog receiver listening on UDP ${normalized.monitorSyslogPort}`);
+      });
+      passiveMonitorListeners.syslog = socket;
+    } catch (error) {
+      console.error(`Syslog receiver start failed: ${error.message}`);
+    }
   }
 }
 
@@ -20562,6 +20713,7 @@ function gracefulShutdown(signal, exitCode = 0) {
   clearInterval(backupIntervalId);
   clearInterval(assetMonitorIntervalId);
   clearInterval(trafficMonitorIntervalId);
+  closePassiveMonitorListeners();
   // 关闭前先断开 WebSocket，避免 server.close() 因长连接迟迟不回调。
   for (const client of wsClients) {
     try { client.close(); } catch (_) {}

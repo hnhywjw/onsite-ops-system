@@ -329,6 +329,16 @@ async function waitFor(predicate, timeoutMs = 10000, intervalMs = 200) {
   return false;
 }
 
+async function waitForAsync(predicate, timeoutMs = 10000, intervalMs = 200) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const result = await predicate();
+    if (result) return result;
+    await new Promise(resolve => setTimeout(resolve, intervalMs));
+  }
+  return null;
+}
+
 function assert(condition, message) {
   if (!condition) {
     throw new Error(message);
@@ -379,7 +389,7 @@ const regressionTestProjectPrefixes = ['提醒回归项目-', '时区提醒项�
 const regressionTestAssetPrefixes = [
   '布局Ping-', '布局SNMP-', '布局他项-', '布局冲突', '布局排序', '布局未分配-', '布局非法U-', '布局缺起始U-',
   '监控回归资产-', '维护窗口资产-', '通知通道资产-', '生命周期资产-', '多项目兼任资产-',
-  '并发测试资产A', '并发测试资产B', '视图范围资产', '无团体字-'
+  '被动上报资产-', '并发测试资产A', '并发测试资产B', '视图范围资产', '无团体字-'
 ];
 
 // 回归用例创建的项目不会自动消失，长期累积会撑爆登录时的项目下拉（pageSize=100）并让 e2e 偶发失败。
@@ -3348,6 +3358,64 @@ async function main() {
   assert(hasAuditLogForTarget(ticketAudit.data.data, 'create', 'ticket', alertTicketId, '监控告警'), '告警转工单未写入审计日志');
   const deleteAlertTicket = await request(`/api/tickets/${alertTicketId}`, { method: 'DELETE', headers: { cookie } });
   assert(deleteAlertTicket.status === 200, '清理告警转工单失败');
+
+  // 被动接收：SNMP Trap 与 Syslog 按源地址匹配资产后生成告警，并复用通知链路。
+  const passiveAsset = await request('/api/assets', {
+    method: 'POST', headers: { cookie, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      name: `被动上报资产-${Date.now()}`, type: '网络设备', brand: '测', model: '测',
+      serialNumber: `SN-PASSIVE-${Date.now()}`, status: '使用中', maintainExpiryDate: '2027-12-31',
+      projectId, monitorEnabled: true, monitorType: 'ping', monitorHost: '127.0.0.1'
+    })
+  });
+  assert(passiveAsset.status === 201, `创建被动上报资产失败: ${JSON.stringify(passiveAsset.data)}`);
+  const passiveAssetId = passiveAsset.data.id;
+  const trapPort = 46162 + (process.pid % 100);
+  const syslogPort = trapPort + 1;
+  const enablePassive = await updateSystemSettings(cookie, {
+    monitorTrapEnabled: true, monitorTrapPort: trapPort,
+    monitorSyslogEnabled: true, monitorSyslogPort: syslogPort
+  });
+  assert(enablePassive.status === 200 && enablePassive.data.systemConfig?.monitorTrapEnabled === true, '开启被动接收失败');
+  const snmp = require('net-snmp');
+  const sendTrap = () => new Promise(resolve => {
+    const session = snmp.createSession('127.0.0.1', 'public', { port: 161, trapPort, version: snmp.Version2c });
+    session.trap('1.3.6.1.4.1.99999.1.1', [{ oid: '1.3.6.1.4.1.99999.1.2', type: snmp.ObjectType.OctetString, value: Buffer.from('regression-trap') }], () => {
+      try { session.close(); } catch (_) {}
+      resolve();
+    });
+  });
+  const sendSyslog = () => new Promise(resolve => {
+    const socket = require('dgram').createSocket('udp4');
+    socket.send(Buffer.from('<11>regression-syslog-error'), syslogPort, '127.0.0.1', () => {
+      try { socket.close(); } catch (_) {}
+      resolve();
+    });
+  });
+  // createReceiver/socket.bind 为异步监听，设置保存后需等待绑定完成再发包，否则首发会丢。
+  await new Promise(resolve => setTimeout(resolve, 800));
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    await sendTrap();
+    await sendSyslog();
+    await new Promise(resolve => setTimeout(resolve, 300));
+  }
+  const passiveAlerts = await waitForAsync(async () => {
+    const list = await request(`/api/monitor/alerts?assetId=${encodeURIComponent(passiveAssetId)}&all=1`, { headers: { cookie } });
+    const rows = list.data.data || [];
+    return rows.some(item => item.metric === 'trap') && rows.some(item => item.metric === 'syslog') ? list : null;
+  }, 15000);
+  assert(passiveAlerts && Array.isArray(passiveAlerts.data.data), 'Trap/Syslog 上报未生成告警');
+  const trapAlert = passiveAlerts.data.data.find(item => item.metric === 'trap');
+  const syslogAlert = passiveAlerts.data.data.find(item => item.metric === 'syslog');
+  assert(trapAlert && trapAlert.content.includes('regression-trap'), `Trap 告警内容缺失: ${JSON.stringify(trapAlert)}`);
+  assert(syslogAlert && syslogAlert.level === 'error' && syslogAlert.content.includes('regression-syslog-error'), `Syslog 告警内容缺失: ${JSON.stringify(syslogAlert)}`);
+  const passiveNotification = await waitForAsync(async () => {
+    const list = await listProjectNotifications(cookie, projectId);
+    return list.some(item => item.sourceId === passiveAssetId && item.category === 'monitor-alert') ? list : null;
+  }, 10000);
+  assert(passiveNotification, 'Trap/Syslog 告警未生成通知');
+  await updateSystemSettings(cookie, { monitorTrapEnabled: false, monitorSyslogEnabled: false });
+  await request(`/api/assets/${passiveAssetId}`, { method: 'DELETE', headers: { cookie } });
 
   const maintenanceAsset = await request('/api/assets', {
     method: 'POST', headers: { cookie, 'Content-Type': 'application/json' },
