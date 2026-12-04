@@ -52,6 +52,8 @@ const defaultMonitorConsecutiveFailures = 3;
 const defaultMonitorCpuThreshold = 90;
 const defaultMonitorMemoryThreshold = 90;
 const defaultMonitorDiskThreshold = 90;
+const defaultMonitorAlertEscalateMinutes = 30;
+const defaultServiceReportAutoPushHour = -1;
 const auditArchiveRetentionDays = parseInt(process.env.AUDIT_ARCHIVE_RETENTION_DAYS, 10) || 180;
 const notificationArchiveRetentionDays = parseInt(process.env.NOTIFICATION_ARCHIVE_RETENTION_DAYS, 10) || 180;
 const localBackupRetentionDays = parseInt(process.env.LOCAL_BACKUP_RETENTION_DAYS, 10) || 180;
@@ -1116,6 +1118,8 @@ function normalizeSystemConfig(rawSystemConfig = {}) {
   const monitorCpuThreshold = Number(rawSystemConfig.monitorCpuThreshold);
   const monitorMemoryThreshold = Number(rawSystemConfig.monitorMemoryThreshold);
   const monitorDiskThreshold = Number(rawSystemConfig.monitorDiskThreshold);
+  const monitorAlertEscalateMinutes = Number(rawSystemConfig.monitorAlertEscalateMinutes);
+  const serviceReportAutoPushHour = Number(rawSystemConfig.serviceReportAutoPushHour);
   return {
     webIdleLogoutMinutes: Number.isFinite(webIdleLogoutMinutes)
       ? Math.min(1440, Math.max(1, Math.round(webIdleLogoutMinutes)))
@@ -1154,6 +1158,10 @@ function normalizeSystemConfig(rawSystemConfig = {}) {
     monitorCpuThreshold: Number.isFinite(monitorCpuThreshold) ? Math.min(100, Math.max(1, Math.round(monitorCpuThreshold))) : defaultMonitorCpuThreshold,
     monitorMemoryThreshold: Number.isFinite(monitorMemoryThreshold) ? Math.min(100, Math.max(1, Math.round(monitorMemoryThreshold))) : defaultMonitorMemoryThreshold,
     monitorDiskThreshold: Number.isFinite(monitorDiskThreshold) ? Math.min(100, Math.max(1, Math.round(monitorDiskThreshold))) : defaultMonitorDiskThreshold,
+    // 未确认告警超过该时长自动升级为严重并再次通知，0 表示关闭自动升级。
+    monitorAlertEscalateMinutes: Number.isFinite(monitorAlertEscalateMinutes) ? Math.min(1440, Math.max(0, Math.round(monitorAlertEscalateMinutes))) : defaultMonitorAlertEscalateMinutes,
+    // 服务报告自动推送：每周期在该小时（本地时区）自动发起签收，-1 表示关闭。
+    serviceReportAutoPushHour: Number.isFinite(serviceReportAutoPushHour) ? Math.min(23, Math.max(-1, Math.round(serviceReportAutoPushHour))) : defaultServiceReportAutoPushHour,
     monitorTargetAllowlist: String(rawSystemConfig.monitorTargetAllowlist || '').trim().slice(0, 4096),
     ssoAutoApproveAllowlist: String(rawSystemConfig.ssoAutoApproveAllowlist || '').trim().slice(0, 4096),
     ssoDefaultProjectId: String(rawSystemConfig.ssoDefaultProjectId || '').trim()
@@ -1207,7 +1215,8 @@ function normalizeRuntimeState(rawRuntimeState = {}) {
     maintenance: {
       lastAuditArchiveDate: String(maintenance.lastAuditArchiveDate || '').trim(),
       lastBackupCleanupWeek: String(maintenance.lastBackupCleanupWeek || '').trim(),
-      lastNotificationCleanupDate: String(maintenance.lastNotificationCleanupDate || '').trim()
+      lastNotificationCleanupDate: String(maintenance.lastNotificationCleanupDate || '').trim(),
+      lastServiceReportAutoPushDate: String(maintenance.lastServiceReportAutoPushDate || '').trim()
     }
   };
 }
@@ -1426,12 +1435,71 @@ function cleanupLoginAttemptStoreFromDb(db) {
   return cleaned;
 }
 
+// 服务报告定时推送：月初在配置的小时后，为仍无签收记录的项目自动发起上一个月服务报告签收，
+// 复用既有签收快照与通知通道，避免另建一套邮件模板造成口径分叉。
+function runServiceReportAutoPush(db) {
+  const config = normalizeSystemConfig(db.systemConfig || {});
+  const hour = config.serviceReportAutoPushHour;
+  if (!Number.isFinite(hour) || hour < 0) return false;
+  const localNow = getSystemNow();
+  const localHour = Number(localNow.slice(11, 13));
+  const localDay = Number(localNow.slice(8, 10));
+  // 月初 7 天内触发，覆盖周末/停机导致的漏推；同一周期由 periodKey 去重。
+  if (localDay > 7 || localHour < hour) return false;
+  const currentMonthStart = `${localNow.slice(0, 8)}01`;
+  const previousMonthAnchor = dateToKey(addDays(parseDateOnly(currentMonthStart), -1));
+  const range = getDateRangeFromPeriod('month', previousMonthAnchor);
+  if (!range) return false;
+  const admin = (db.users || []).find(item => item.role === 'admin' && item.status === 'active');
+  let changed = false;
+  db.reportSignoffs = db.reportSignoffs || [];
+  for (const project of db.projects || []) {
+    const existing = db.reportSignoffs.find(item => item.projectId === project.id && item.periodKey === range.periodKey);
+    if (existing) continue;
+    const snapshot = buildServiceReportSnapshot(db, project.id, {
+      period: range.period,
+      anchorDate: previousMonthAnchor
+    });
+    if (!snapshot) continue;
+    const target = {
+      id: id('reportSignoff'),
+      projectId: project.id,
+      periodKey: range.periodKey,
+      period: range.period,
+      rangeStart: range.rangeStart,
+      rangeEnd: range.rangeEnd,
+      status: 'pending',
+      snapshot: canonicalizeJson(snapshot),
+      snapshotHash: buildReportSignoffHash(snapshot),
+      issuedBy: admin ? admin.id : '',
+      issuedByName: admin ? (admin.name || admin.username || '系统') : '系统',
+      issuedAt: now(),
+      signedBy: '',
+      signedByName: '',
+      signedAt: '',
+      comment: '',
+      createdAt: now(),
+      updatedAt: now()
+    };
+    db.reportSignoffs.unshift(target);
+    createNotification(db, project.id, '服务报告待签收', `服务报告（${range.label}）已按计划自动发起签收，请客户确认。`, 'info', 'report-signoff', 'reportSignoff', target.id);
+    if (admin) appendAuditLog(db, admin, 'create', 'reportSignoff', target.id, `定时推送服务报告签收（${range.label}）`, project.id);
+    changed = true;
+  }
+  return changed;
+}
+
 function runMaintenanceTasks(db) {
   let changed = false;
   const runtimeState = ensureRuntimeState(db);
   const currentDate = new Date();
   const todayKey = formatDateKey(currentDate);
   const weekKey = formatWeekKey(currentDate);
+
+  if (runtimeState.maintenance.lastServiceReportAutoPushDate !== todayKey) {
+    if (runServiceReportAutoPush(db)) changed = true;
+    runtimeState.maintenance.lastServiceReportAutoPushDate = todayKey;
+  }
 
   if (runtimeState.maintenance.lastAuditArchiveDate !== todayKey) {
     // 审计日志按追加顺序存储（最新在尾部）：保留最近的 500 条，把更早的历史归档到文件。
@@ -1846,14 +1914,24 @@ function redactNetworkDetails(text) {
 function sanitizeAssetForApi(asset, viewer) {
   if (!asset) return asset;
   const { snmpCommunity, ...rest } = asset;
-  const result = { ...rest, hasSnmpCommunity: Boolean(String(snmpCommunity || '').trim()) };
+  const { snmpV3AuthPassword, snmpV3PrivPassword, ...safeRest } = rest;
+  const result = {
+    ...safeRest,
+    hasSnmpCommunity: Boolean(String(snmpCommunity || '').trim()),
+    hasSnmpV3AuthPassword: Boolean(String(snmpV3AuthPassword || '').trim()),
+    hasSnmpV3PrivPassword: Boolean(String(snmpV3PrivPassword || '').trim())
+  };
   if (viewer && viewer.role === 'customer') {
     delete result.monitorHost;
     delete result.installationLocation;
     delete result.serialNumber;
     delete result.notes;
     delete result.snmpPort;
+    delete result.snmpV3User;
+    delete result.snmpVersion;
     delete result.hasSnmpCommunity;
+    delete result.hasSnmpV3AuthPassword;
+    delete result.hasSnmpV3PrivPassword;
   }
   return result;
 }
@@ -1897,6 +1975,10 @@ function readCabinetFields(body = {}) {
 
 const ASSET_TYPE_OPTIONS = ['网络设备', '安全设备', '服务器', '存储', '监控', 'UPS配电', '空调系统', '其它'];
 const ASSET_MONITOR_TYPES = ['ping', 'tcp', 'snmp'];
+const ASSET_SNMP_VERSIONS = ['v1', 'v2c', 'v3'];
+const SNMP_V3_SECURITY_LEVELS = ['noAuthNoPriv', 'authNoPriv', 'authPriv'];
+const SNMP_V3_AUTH_PROTOCOLS = ['md5', 'sha'];
+const SNMP_V3_PRIV_PROTOCOLS = ['des', 'aes'];
 const ASSET_RELATION_TYPES = ['connected', 'depends_on', 'hosts', 'monitors', 'backup', 'powers'];
 const ASSET_STATUS_OPTIONS = ['使用中', '闲置', '维修中', '借出', '待报废', '已报废', '已退役'];
 const ASSET_LIFECYCLE_ACTIONS = ['create', 'update', 'status', 'transfer', 'checkout', 'return', 'retire', 'scrap', 'inventory'];
@@ -1962,6 +2044,14 @@ function parseAssetIdFromPath(pathname) {
   return assetId;
 }
 
+// 资产级监控阈值：未配置返回空串（沿用全局），配置时限定 1-100 的整数百分比。
+function normalizeAssetThreshold(value) {
+  if (value === undefined || value === null || String(value).trim() === '') return '';
+  const n = Number(value);
+  if (!Number.isFinite(n)) return '';
+  return String(Math.min(100, Math.max(1, Math.round(n))));
+}
+
 function readMonitorFields(body = {}, existing = null) {
   const monitorEnabled = body.monitorEnabled !== undefined
     ? (body.monitorEnabled === true || body.monitorEnabled === 'true')
@@ -1988,7 +2078,52 @@ function readMonitorFields(body = {}, existing = null) {
   const snmpPortRaw = body.snmpPort !== undefined ? body.snmpPort : (existing?.snmpPort || '161');
   const snmpPort = String(snmpPortRaw || '').trim() || '161';
   if (snmpPort && !validatePort(snmpPort)) return { error: 'SNMP 端口无效' };
-  return { monitorEnabled, monitorType, monitorHost, monitorPort, snmpCommunity, snmpPort };
+  const snmpVersionRaw = String(body.snmpVersion !== undefined ? body.snmpVersion : (existing?.snmpVersion || 'v2c')).trim();
+  const snmpVersion = ASSET_SNMP_VERSIONS.includes(snmpVersionRaw) ? snmpVersionRaw : 'v2c';
+  const readV3Secret = (field, clearField) => {
+    if (body[clearField] === true || body[clearField] === 'true') return '';
+    if (body[field] === undefined) return String(existing?.[field] || '');
+    const next = String(body[field] || '').trim();
+    // 留空表示保持原密文，避免只改用户名时把已保存的认证密钥清空。
+    return next ? `enc:${encryptCredential(next)}` : String(existing?.[field] || '');
+  };
+  const snmpV3User = String(body.snmpV3User !== undefined ? body.snmpV3User : (existing?.snmpV3User || '')).trim().slice(0, 128);
+  const snmpV3SecurityLevelRaw = String(body.snmpV3SecurityLevel !== undefined ? body.snmpV3SecurityLevel : (existing?.snmpV3SecurityLevel || 'authNoPriv')).trim();
+  const snmpV3SecurityLevel = SNMP_V3_SECURITY_LEVELS.includes(snmpV3SecurityLevelRaw) ? snmpV3SecurityLevelRaw : 'authNoPriv';
+  const snmpV3AuthProtocolRaw = String(body.snmpV3AuthProtocol !== undefined ? body.snmpV3AuthProtocol : (existing?.snmpV3AuthProtocol || 'sha')).trim();
+  const snmpV3AuthProtocol = SNMP_V3_AUTH_PROTOCOLS.includes(snmpV3AuthProtocolRaw) ? snmpV3AuthProtocolRaw : 'sha';
+  const snmpV3PrivProtocolRaw = String(body.snmpV3PrivProtocol !== undefined ? body.snmpV3PrivProtocol : (existing?.snmpV3PrivProtocol || 'aes')).trim();
+  const snmpV3PrivProtocol = SNMP_V3_PRIV_PROTOCOLS.includes(snmpV3PrivProtocolRaw) ? snmpV3PrivProtocolRaw : 'aes';
+  const snmpV3AuthPassword = readV3Secret('snmpV3AuthPassword', 'clearSnmpV3AuthPassword');
+  const snmpV3PrivPassword = readV3Secret('snmpV3PrivPassword', 'clearSnmpV3PrivPassword');
+  // v3 启用时必须提供用户名；认证/加密等级决定必需的密钥。
+  if (monitorEnabled && monitorType === 'snmp' && snmpVersion === 'v3') {
+    if (!snmpV3User) return { error: 'SNMP v3 必须填写用户名' };
+    if (snmpV3SecurityLevel !== 'noAuthNoPriv' && !snmpV3AuthPassword) return { error: 'SNMP v3 认证等级需要认证密码' };
+    if (snmpV3SecurityLevel === 'authPriv' && !snmpV3PrivPassword) return { error: 'SNMP v3 加密等级需要加密密码' };
+  }
+  // 资产级阈值留空表示沿用全局，填写时必须是 1-100 的整数。
+  const readThreshold = (field, label) => {
+    const raw = body[field] !== undefined ? body[field] : existing?.[field];
+    if (raw === undefined || raw === null || String(raw).trim() === '') return { value: '' };
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n < 1 || n > 100) return { error: `${label}须为 1-100 的数值` };
+    return { value: String(Math.round(n)) };
+  };
+  const cpuThreshold = readThreshold('monitorCpuThreshold', 'CPU 阈值');
+  if (cpuThreshold.error) return { error: cpuThreshold.error };
+  const memoryThreshold = readThreshold('monitorMemoryThreshold', '内存阈值');
+  if (memoryThreshold.error) return { error: memoryThreshold.error };
+  const diskThreshold = readThreshold('monitorDiskThreshold', '磁盘阈值');
+  if (diskThreshold.error) return { error: diskThreshold.error };
+  return {
+    monitorEnabled, monitorType, monitorHost, monitorPort, snmpCommunity, snmpPort,
+    snmpVersion, snmpV3User, snmpV3SecurityLevel, snmpV3AuthProtocol, snmpV3PrivProtocol,
+    snmpV3AuthPassword, snmpV3PrivPassword,
+    monitorCpuThreshold: cpuThreshold.value,
+    monitorMemoryThreshold: memoryThreshold.value,
+    monitorDiskThreshold: diskThreshold.value
+  };
 }
 
 function readImportedMonitorFields(row = {}) {
@@ -3642,13 +3777,143 @@ async function snmpWalkSubtreeNative(host, port, community, oid, timeoutMs = 400
   });
 }
 
-async function snmpWalkSubtree(host, port, community, oid, timeoutMs = 4000) {
-  if (loadSnmpNative()) {
-    try {
-      return await snmpWalkSubtreeNative(host, port, community, oid, timeoutMs);
-    } catch (_) {}
+async function snmpWalkSubtree(host, port, community, oid, timeoutMs = 4000, maxItems = 128) {
+  // 手写 BER 的 GetNext 逐个遍历有明确上限；snmp-native 的 getSubtree 在不可达目标上曾触发
+  // 递归栈溢出并带崩监控调度，因此遍历统一走可中断的 UDP 实现。
+  return snmpWalkSubtreeUdp(host, port, community, oid, timeoutMs, maxItems);
+}
+
+let netSnmpModule = undefined;
+function loadNetSnmp() {
+  if (netSnmpModule !== undefined) return netSnmpModule;
+  try {
+    netSnmpModule = require('net-snmp');
+  } catch (_) {
+    netSnmpModule = null;
   }
-  return snmpWalkSubtreeUdp(host, port, community, oid, timeoutMs);
+  return netSnmpModule;
+}
+
+function oidToString(oid) {
+  return Array.isArray(oid) ? oid.join('.') : String(oid || '');
+}
+
+function oidFromString(value) {
+  return String(value || '').split('.').filter(part => part !== '').map(part => Number(part)).filter(n => Number.isFinite(n));
+}
+
+// 资产 SNMP 凭据：v1/v2c 走团体字，v3 走 USM 用户名 + 认证/加密密钥。
+function resolveAssetSnmpConfig(asset) {
+  const version = ASSET_SNMP_VERSIONS.includes(String(asset && asset.snmpVersion)) ? asset.snmpVersion : 'v2c';
+  const host = String(asset && asset.monitorHost || '').trim();
+  const port = parseInt(asset && asset.snmpPort || '161', 10);
+  const config = { version, host, port, community: String(asset && asset.snmpCommunity || '').trim() };
+  if (version === 'v3') {
+    const decodeSecret = value => {
+      const stored = String(value || '');
+      if (!stored) return '';
+      if (!stored.startsWith('enc:')) return stored;
+      try { return decryptCredential(stored.slice(4)); } catch (_) { return ''; }
+    };
+    config.v3 = {
+      name: String(asset.snmpV3User || '').trim(),
+      level: SNMP_V3_SECURITY_LEVELS.includes(asset.snmpV3SecurityLevel) ? asset.snmpV3SecurityLevel : 'authNoPriv',
+      authProtocol: SNMP_V3_AUTH_PROTOCOLS.includes(asset.snmpV3AuthProtocol) ? asset.snmpV3AuthProtocol : 'sha',
+      authKey: decodeSecret(asset.snmpV3AuthPassword),
+      privProtocol: SNMP_V3_PRIV_PROTOCOLS.includes(asset.snmpV3PrivProtocol) ? asset.snmpV3PrivProtocol : 'aes',
+      privKey: decodeSecret(asset.snmpV3PrivPassword)
+    };
+  }
+  return config;
+}
+
+function assetSnmpConfigured(asset) {
+  const config = resolveAssetSnmpConfig(asset);
+  if (!config.host || !validateHost(config.host) || !validatePort(config.port)) return false;
+  if (config.version === 'v3') {
+    const v3 = config.v3;
+    if (!v3.name) return false;
+    if (v3.level === 'noAuthNoPriv') return true;
+    if (!v3.authKey) return false;
+    if (v3.level === 'authPriv' && !v3.privKey) return false;
+    return true;
+  }
+  return Boolean(config.community);
+}
+
+async function snmpV3GetAndWalk(asset, timeoutMs) {
+  const snmp = loadNetSnmp();
+  if (!snmp) throw new Error('net-snmp unavailable');
+  const config = resolveAssetSnmpConfig(asset);
+  const gate = await resolveMonitorTargetAddress(config.host);
+  if (!gate.ok) throw new Error(gate.message || '目标地址不允许探测');
+  const user = {
+    name: config.v3.name,
+    level: config.v3.level === 'authPriv'
+      ? snmp.SecurityLevel.authPriv
+      : config.v3.level === 'authNoPriv' ? snmp.SecurityLevel.authNoPriv : snmp.SecurityLevel.noAuthNoPriv,
+    authProtocol: config.v3.authProtocol === 'md5' ? snmp.AuthProtocols.md5 : snmp.AuthProtocols.sha,
+    authKey: config.v3.authKey,
+    privProtocol: config.v3.privProtocol === 'des' ? snmp.PrivProtocols.des : snmp.PrivProtocols.aes,
+    privKey: config.v3.privKey
+  };
+  const session = snmp.createV3Session(gate.address, user, {
+    port: config.port,
+    retries: 0,
+    timeout: Math.max(500, timeoutMs || 3000)
+  });
+  const close = () => { try { session.close(); } catch (_) {} };
+  return {
+    get: oid => new Promise((resolve, reject) => {
+      session.get([oidToString(oid)], (error, varbinds) => {
+        if (error) return reject(error);
+        const vb = (varbinds || [])[0];
+        resolve(vb && !snmp.isVarbindError(vb) ? { oid: oidFromString(vb.oid), value: vb.value } : null);
+      });
+    }),
+    walk: (oid, walkTimeoutMs = timeoutMs, maxItems = 128) => new Promise((resolve, reject) => {
+      const baseOid = oidToString(oid);
+      const items = [];
+      let finished = false;
+      const finish = (error) => {
+        if (finished) return;
+        finished = true;
+        if (error) return reject(error);
+        resolve(items);
+      };
+      const guard = setTimeout(() => finish(new Error('SNMP timeout')), (walkTimeoutMs || 4000) + 1000);
+      session.walk(baseOid, 10, varbinds => {
+        for (const vb of varbinds || []) {
+          if (!vb || snmp.isVarbindError(vb)) continue;
+          const oidArr = oidFromString(vb.oid);
+          if (!oidStartsWith(oidArr, oid)) continue;
+          items.push({ oid: oidArr, value: vb.value, index: oidArr[oidArr.length - 1] });
+          if (items.length >= maxItems) {
+            clearTimeout(guard);
+            finish(null);
+            return true;
+          }
+        }
+        return false;
+      }, error => {
+        clearTimeout(guard);
+        finish(error);
+      });
+    }),
+    close
+  };
+}
+
+// 统一 SNMP 客户端：v1/v2c 继续使用原有手写 BER 与地址策略，v3 使用 net-snmp USM 会话。
+async function createAssetSnmpClient(asset, timeoutMs = 3000) {
+  if (!assetSnmpConfigured(asset)) return null;
+  const config = resolveAssetSnmpConfig(asset);
+  if (config.version === 'v3') return snmpV3GetAndWalk(asset, timeoutMs);
+  return {
+    get: oid => snmpGetUdp(config.host, config.port, config.community, oid, timeoutMs),
+    walk: (oid, walkTimeoutMs = timeoutMs, maxItems = 128) => snmpWalkSubtree(config.host, config.port, config.community, oid, walkTimeoutMs, maxItems),
+    close: () => {}
+  };
 }
 
 function isDocumentAttachmentPathSafe(filePath) {
@@ -3798,6 +4063,17 @@ function normalizeDb(raw = {}) {
       monitorPort: asset.monitorPort || '',
       snmpCommunity: asset.snmpCommunity || '',
       snmpPort: asset.snmpPort || '161',
+      snmpVersion: ASSET_SNMP_VERSIONS.includes(asset.snmpVersion) ? asset.snmpVersion : 'v2c',
+      snmpV3User: asset.snmpV3User || '',
+      snmpV3SecurityLevel: SNMP_V3_SECURITY_LEVELS.includes(asset.snmpV3SecurityLevel) ? asset.snmpV3SecurityLevel : 'authNoPriv',
+      snmpV3AuthProtocol: SNMP_V3_AUTH_PROTOCOLS.includes(asset.snmpV3AuthProtocol) ? asset.snmpV3AuthProtocol : 'sha',
+      snmpV3PrivProtocol: SNMP_V3_PRIV_PROTOCOLS.includes(asset.snmpV3PrivProtocol) ? asset.snmpV3PrivProtocol : 'aes',
+      snmpV3AuthPassword: asset.snmpV3AuthPassword || '',
+      snmpV3PrivPassword: asset.snmpV3PrivPassword || '',
+      // 资产级阈值覆盖：核心设备与边缘设备的合理水位差异很大，留空表示沿用全局配置。
+      monitorCpuThreshold: normalizeAssetThreshold(asset.monitorCpuThreshold),
+      monitorMemoryThreshold: normalizeAssetThreshold(asset.monitorMemoryThreshold),
+      monitorDiskThreshold: normalizeAssetThreshold(asset.monitorDiskThreshold),
       // createdBy 用于非管理员的所有权校验，归一化时必须保留，否则重启后普通工程师将永久无法修改/删除自己创建的资产。
       createdBy: asset.createdBy || '',
       createdAt: asset.createdAt || now()
@@ -4157,6 +4433,9 @@ function normalizeDb(raw = {}) {
       acknowledgedBy: item.acknowledgedBy || '',
       acknowledgedByName: item.acknowledgedByName || '',
       acknowledgeNote: item.acknowledgeNote || '',
+      escalatedAt: item.escalatedAt || '',
+      ticketId: item.ticketId || '',
+      ticketNo: item.ticketNo || '',
       resolvedAt: item.resolvedAt || '',
       resolvedReason: item.resolvedReason || '',
       silencedUntil: item.silencedUntil || '',
@@ -4622,7 +4901,7 @@ function fillMissingSecretFields(incoming = [], current = [], fields = []) {
 function fillMissingSnapshotSecrets(raw, currentDb) {
   const next = { ...(raw || {}) };
   next.users = fillMissingSecretFields(raw.users, currentDb.users, ['passwordHash', 'securityQuestion', 'securityAnswerHash']);
-  next.assets = fillMissingSecretFields(raw.assets, currentDb.assets, ['snmpCommunity']);
+  next.assets = fillMissingSecretFields(raw.assets, currentDb.assets, ['snmpCommunity', 'snmpV3AuthPassword', 'snmpV3PrivPassword']);
   next.documents = fillMissingSecretFields(raw.documents, currentDb.documents, DOCUMENT_SECRET_FIELDS);
   next.aiInspectionTargets = fillMissingSecretFields(raw.aiInspectionTargets, currentDb.aiInspectionTargets, ['password', 'privateKey', 'accessToken', 'community']);
   return next;
@@ -6558,28 +6837,47 @@ function normalizeNotificationChannelInput(body, previous = null) {
   return { channel };
 }
 
-// 通道投递在落库之外异步执行，失败只记录到通道状态，不能影响站内通知与业务事务。
-function queueExternalNotification(notification) {
-  if (!notification || !notification.category) return;
-  setImmediate(() => {
-    deliverNotificationExternally(notification).catch(error => {
+// 外发失败重试：内网邮件/Webhook 接收端短暂不可达很常见，单次投递会把告警直接丢掉。
+// 失败按指数退避重投，最多 3 次，最终仍失败才保留在通道 lastError 上。
+const externalNotificationRetryDelaysMs = [0, 30000, 120000];
+
+function scheduleExternalNotificationAttempt(notification, attempt, channelIds = null) {
+  const delay = externalNotificationRetryDelaysMs[attempt] ?? externalNotificationRetryDelaysMs[externalNotificationRetryDelaysMs.length - 1];
+  const run = () => {
+    deliverNotificationExternally(notification, attempt, channelIds).catch(error => {
       logStorageFailure('External notification delivery failed', error);
     });
-  });
+  };
+  if (delay > 0) {
+    const timer = setTimeout(run, delay);
+    timer.unref?.();
+  } else {
+    setImmediate(run);
+  }
 }
 
-async function deliverNotificationExternally(notification) {
+// 通道投递在落库之外异步执行，失败重试也不能影响站内通知与业务事务。
+function queueExternalNotification(notification) {
+  if (!notification || !notification.category) return;
+  scheduleExternalNotificationAttempt(notification, 0);
+}
+
+async function deliverNotificationExternally(notification, attempt = 0, onlyChannelIds = null) {
   const group = notificationEventGroup(notification.category);
   if (!group) return;
   const db = await readDb();
+  const onlyIds = Array.isArray(onlyChannelIds) ? new Set(onlyChannelIds) : null;
   const channels = (db.notificationChannels || []).filter(channel => channel.enabled !== false
+    && (!onlyIds || onlyIds.has(channel.id))
     && (!channel.projectId || !notification.projectId || channel.projectId === notification.projectId)
     && (channel.events || []).includes(group));
   if (!channels.length) return;
   let changed = false;
+  const failedChannelIds = [];
   for (const channel of channels) {
     const outcome = await deliverToChannel(channel, notification);
     channel.lastSentAt = outcome.ok ? now() : channel.lastSentAt;
+    if (!outcome.ok) failedChannelIds.push(channel.id);
     channel.lastError = outcome.ok ? '' : String(outcome.message || '发送失败').slice(0, 500);
     changed = true;
   }
@@ -6589,6 +6887,10 @@ async function deliverNotificationExternally(notification) {
     } catch (error) {
       logStorageFailure('Notification channel status write failed', error);
     }
+  }
+  // 只重投本轮失败的通道，已成功通道不会收到重复通知。
+  if (failedChannelIds.length && attempt + 1 < externalNotificationRetryDelaysMs.length) {
+    scheduleExternalNotificationAttempt(notification, attempt + 1, failedChannelIds);
   }
 }
 
@@ -9777,6 +10079,33 @@ function summarizeReportSpareParts(spareParts) {
   };
 }
 
+// 服务报告中的设备运行状态：告警次数按周期统计，可用率取各监控资产采样中在线点占比。
+function summarizeReportMonitor(db, projectId, range) {
+  const assets = (db.assets || []).filter(item => item.projectId === projectId && item.monitorEnabled && item.monitorHost);
+  const monitoredAssetIds = new Set(assets.map(item => item.id));
+  const sinceMs = Date.parse(`${range.rangeStart}T00:00:00`);
+  const untilMs = Date.parse(`${range.rangeEnd}T23:59:59.999`);
+  let totalSamples = 0;
+  let onlineSamples = 0;
+  for (const asset of assets) {
+    const samples = readMonitorHistorySamples(asset.id, sinceMs, untilMs);
+    totalSamples += samples.length;
+    onlineSamples += samples.filter(item => item.status === 'online').length;
+  }
+  const alerts = (db.monitorAlerts || []).filter(item => item.projectId === projectId
+    && String(item.lastTriggeredAt || item.createdAt || '').slice(0, 10) >= range.rangeStart
+    && String(item.lastTriggeredAt || item.createdAt || '').slice(0, 10) <= range.rangeEnd);
+  const resolved = alerts.filter(item => item.status === 'resolved').length;
+  return {
+    monitoredAssetCount: assets.length,
+    availabilityRate: totalSamples ? Number(((onlineSamples / totalSamples) * 100).toFixed(1)) : null,
+    sampleCount: totalSamples,
+    alertCount: alerts.length,
+    alertResolvedCount: resolved,
+    alertOpenCount: alerts.length - resolved
+  };
+}
+
 // 趋势按周期粒度分桶：日报/周报按天，月报按周，年报按月，避免 PPT 柱状图无法展示。
 function buildReportTrend(period, range, logs, tickets, incidents) {
   if (!range) return [];
@@ -10415,10 +10744,14 @@ function buildServiceReportSnapshot(db, projectId, filters = {}) {
   const incidentMetrics = summarizeReportIncidents(incidents);
   const inspectionMetrics = summarizeReportInspections(executions);
   const inventoryMetrics = summarizeReportSpareParts(spareParts);
+  const monitorMetrics = summarizeReportMonitor(db, projectId, range);
   const serviceInsights = [
     `本周期完成服务记录 ${logs.length} 条、投入 ${totalHours} 小时，巡检执行 ${inspectionMetrics.total} 次（异常 ${inspectionMetrics.abnormal} 次，整改建议 ${inspectionMetrics.rectification} 项）。`,
     `工单 ${ticketMetrics.total} 单，闭环 ${ticketMetrics.closed} 单，SLA 达标率 ${ticketMetrics.slaComplianceRate === null ? '-' : `${ticketMetrics.slaComplianceRate}%`}${ticketMetrics.overdue ? `，超时 ${ticketMetrics.overdue} 单` : ''}。`,
     `故障 ${incidentMetrics.total} 起，已恢复/关闭 ${incidentMetrics.closed} 起，未闭环 ${incidentMetrics.open} 起${incidentMetrics.overdue ? `，SLA 超时 ${incidentMetrics.overdue} 起` : ''}。`,
+    monitorMetrics.monitoredAssetCount
+      ? `监控设备 ${monitorMetrics.monitoredAssetCount} 台，可用率 ${monitorMetrics.availabilityRate === null ? '-' : `${monitorMetrics.availabilityRate}%`}，周期告警 ${monitorMetrics.alertCount} 次（未恢复 ${monitorMetrics.alertOpenCount} 次）。`
+      : '本周期无已启用监控的设备。',
     `备件保障 ${inventoryMetrics.total} 类，低库存 ${inventoryMetrics.lowStockCount} 项，服务连续性风险已纳入跟踪。`
   ];
   return {
@@ -10449,6 +10782,10 @@ function buildServiceReportSnapshot(db, projectId, filters = {}) {
       incidentOverdueCount: incidentMetrics.overdue,
       inspectionAbnormalCount: inspectionMetrics.abnormal,
       inspectionRectificationCount: inspectionMetrics.rectification,
+      monitoredAssetCount: monitorMetrics.monitoredAssetCount,
+      monitorAvailabilityRate: monitorMetrics.availabilityRate,
+      monitorAlertCount: monitorMetrics.alertCount,
+      monitorAlertOpenCount: monitorMetrics.alertOpenCount,
       lowStockCount: inventoryMetrics.lowStockCount
     },
     logs: logs.map(item => ({
@@ -10491,6 +10828,7 @@ function buildServiceReportSnapshot(db, projectId, filters = {}) {
       occurredAt: item.occurredAt || item.createdAt || ''
     })),
     incidentMetrics,
+    monitorMetrics,
     inspectionMetrics,
     inventoryMetrics: {
       total: inventoryMetrics.total,
@@ -10526,6 +10864,10 @@ function presentReportSignoff(item, includeSnapshot = false) {
       incidentCount: Number(metrics.incidentCount || 0),
       incidentOpenCount: Number(metrics.incidentOpenCount || 0),
       inspectionAbnormalCount: Number(metrics.inspectionAbnormalCount || 0),
+      monitoredAssetCount: Number(metrics.monitoredAssetCount || 0),
+      monitorAvailabilityRate: metrics.monitorAvailabilityRate ?? null,
+      monitorAlertCount: Number(metrics.monitorAlertCount || 0),
+      monitorAlertOpenCount: Number(metrics.monitorAlertOpenCount || 0),
       lowStockCount: Number(metrics.lowStockCount || 0)
     },
     hasSnapshot: Boolean(snapshot),
@@ -10660,6 +11002,9 @@ function buildServiceReportHtml(db, projectId, filters, viewer, signoff = null) 
       <div class="stat"><span>工单 SLA 达标率</span><strong>${metrics.ticketSlaComplianceRate === null || metrics.ticketSlaComplianceRate === undefined ? '-' : `${Number(metrics.ticketSlaComplianceRate)}%`}</strong></div>
       <div class="stat"><span>未闭环故障</span><strong>${Number(metrics.incidentOpenCount || 0)} / ${Number(metrics.incidentCount || 0)}</strong></div>
       <div class="stat"><span>巡检异常</span><strong>${Number(metrics.inspectionAbnormalCount || inspectionMetrics.abnormal || 0)}</strong></div>
+      <div class="stat"><span>设备可用率</span><strong>${metrics.monitorAvailabilityRate === null || metrics.monitorAvailabilityRate === undefined ? '-' : `${Number(metrics.monitorAvailabilityRate)}%`}</strong></div>
+      <div class="stat"><span>监控告警</span><strong>${Number(metrics.monitorAlertCount || 0)}</strong></div>
+      <div class="stat"><span>未恢复告警</span><strong>${Number(metrics.monitorAlertOpenCount || 0)}</strong></div>
       <div class="stat"><span>低库存备件</span><strong>${lowStockCount}</strong></div>
     </div>
     ${insights.length ? `<h2>服务结论摘要</h2><div class="insight-grid">${insights.map((text, index) => `<div class="insight"><span class="insight-no">${index + 1}</span><div>${escapeHtml(text)}</div></div>`).join('')}</div>` : ''}
@@ -13500,6 +13845,16 @@ const requestHandler = async (req, res) => {
         monitorPort: monitorFields.monitorPort,
         snmpCommunity: monitorFields.snmpCommunity,
         snmpPort: monitorFields.snmpPort,
+        snmpVersion: monitorFields.snmpVersion,
+        snmpV3User: monitorFields.snmpV3User,
+        snmpV3SecurityLevel: monitorFields.snmpV3SecurityLevel,
+        snmpV3AuthProtocol: monitorFields.snmpV3AuthProtocol,
+        snmpV3PrivProtocol: monitorFields.snmpV3PrivProtocol,
+        snmpV3AuthPassword: monitorFields.snmpV3AuthPassword,
+        snmpV3PrivPassword: monitorFields.snmpV3PrivPassword,
+        monitorCpuThreshold: monitorFields.monitorCpuThreshold,
+        monitorMemoryThreshold: monitorFields.monitorMemoryThreshold,
+        monitorDiskThreshold: monitorFields.monitorDiskThreshold,
         createdBy: user.id,
         createdAt: now()
       };
@@ -13618,6 +13973,13 @@ const requestHandler = async (req, res) => {
           monitorPort: monitorFields.monitorPort,
           snmpCommunity: monitorFields.snmpCommunity,
           snmpPort: monitorFields.snmpPort,
+          snmpVersion: monitorFields.snmpVersion,
+          snmpV3User: monitorFields.snmpV3User,
+          snmpV3SecurityLevel: monitorFields.snmpV3SecurityLevel,
+          snmpV3AuthProtocol: monitorFields.snmpV3AuthProtocol,
+          snmpV3PrivProtocol: monitorFields.snmpV3PrivProtocol,
+          snmpV3AuthPassword: monitorFields.snmpV3AuthPassword,
+          snmpV3PrivPassword: monitorFields.snmpV3PrivPassword,
           createdBy: user.id,
           createdAt: now()
         };
@@ -13674,7 +14036,7 @@ const requestHandler = async (req, res) => {
         || checkTextLength(body.version, 32, '版本')
         || checkTextLength(body.notes, 4000, '备注');
       if (assetLengthError) return json(res, 400, { message: assetLengthError });
-      const monitorChanged = ['monitorEnabled', 'monitorType', 'monitorHost', 'monitorPort', 'snmpCommunity', 'snmpPort']
+      const monitorChanged = ['monitorEnabled', 'monitorType', 'monitorHost', 'monitorPort', 'snmpCommunity', 'snmpPort', 'snmpVersion', 'snmpV3User', 'snmpV3SecurityLevel', 'snmpV3AuthProtocol', 'snmpV3PrivProtocol', 'snmpV3AuthPassword', 'snmpV3PrivPassword']
         .some(field => monitorFields[field] !== target[field]);
       target.projectId = projectId;
       target.type = typeField.type;
@@ -13707,6 +14069,16 @@ const requestHandler = async (req, res) => {
       target.monitorPort = monitorFields.monitorPort;
       target.snmpCommunity = monitorFields.snmpCommunity;
       target.snmpPort = monitorFields.snmpPort;
+      target.snmpVersion = monitorFields.snmpVersion;
+      target.snmpV3User = monitorFields.snmpV3User;
+      target.snmpV3SecurityLevel = monitorFields.snmpV3SecurityLevel;
+      target.snmpV3AuthProtocol = monitorFields.snmpV3AuthProtocol;
+      target.snmpV3PrivProtocol = monitorFields.snmpV3PrivProtocol;
+      target.snmpV3AuthPassword = monitorFields.snmpV3AuthPassword;
+      target.snmpV3PrivPassword = monitorFields.snmpV3PrivPassword;
+      target.monitorCpuThreshold = monitorFields.monitorCpuThreshold;
+      target.monitorMemoryThreshold = monitorFields.monitorMemoryThreshold;
+      target.monitorDiskThreshold = monitorFields.monitorDiskThreshold;
       if (monitorChanged) {
         invalidateAssetRuntimeState(target.id);
         // 关闭监控时结束未恢复告警，避免监控已停用仍显示处理中。
@@ -13973,15 +14345,18 @@ const requestHandler = async (req, res) => {
       if (!canViewProject(user, asset.projectId)) return json(res, 403, { message: '无权访问该资产' });
       const host = String(asset.monitorHost || '').trim();
       if (!host || !validateHost(host)) return json(res, 200, { interfaces: [] });
-      const community = String(asset.snmpCommunity || '').trim();
-      if (!community) return json(res, 200, { interfaces: [] });
-
+      if (!assetSnmpConfigured(asset)) return json(res, 200, { interfaces: [] });
+      let client;
       try {
-        const ifList = await snmpWalkSubtree(host, parseInt(asset.snmpPort || '161', 10), community, [1, 3, 6, 1, 2, 1, 2, 2, 1, 2], 5000);
+        client = await createAssetSnmpClient(asset, 5000);
+        if (!client) return json(res, 200, { interfaces: [] });
+        const ifList = await client.walk([1, 3, 6, 1, 2, 1, 2, 2, 1, 2], 5000);
         ifList.sort((a, b) => a.index - b.index);
         return json(res, 200, { interfaces: ifList.map(i => String(i.value)) });
       } catch (e) {
         return json(res, 200, { interfaces: [], error: e.message });
+      } finally {
+        if (client) client.close();
       }
     }
 
@@ -14199,6 +14574,63 @@ const requestHandler = async (req, res) => {
       }
       await writeDb(db, { replaceCollections: ['monitorAlerts'] });
       return json(res, 200, alert);
+    }
+
+    // 告警转工单：驻场值班从告警直接建单，sourceType/sourceId 保留来源，避免重复录入与追溯断链。
+    if (req.method === 'POST' && pathname.match(/^\/api\/monitor\/alerts\/[^/]+\/ticket$/)) {
+      const user = requireEditor(req, res, db);
+      if (!user) return;
+      const alertId = pathname.split('/')[4];
+      const alert = (db.monitorAlerts || []).find(item => item.id === alertId);
+      if (!alert) return json(res, 404, { message: '告警不存在' });
+      if (!canViewProject(user, alert.projectId)) return json(res, 403, { message: '无权处理该告警' });
+      if (alert.ticketId) return json(res, 409, { message: `该告警已转工单 ${alert.ticketNo || ''}`.trim() });
+      const body = await readBody(req);
+      const outcome = await withDbMutationLock(async () => {
+        const lockDb = await readDb();
+        const lockAlert = (lockDb.monitorAlerts || []).find(item => item.id === alertId);
+        if (!lockAlert) return { status: 404, message: '告警不存在' };
+        if (lockAlert.ticketId) return { status: 409, message: `该告警已转工单 ${lockAlert.ticketNo || ''}`.trim() };
+        const createdAt = now();
+        const priority = lockAlert.level === 'error' ? '高' : '中';
+        const ticket = {
+          id: id('ticket'),
+          ticketNo: nextTicketNo(lockDb),
+          projectId: lockAlert.projectId || '',
+          assetId: lockAlert.assetId || '',
+          title: String(body.title || lockAlert.title || '监控告警处理').slice(0, 120),
+          description: String(body.description || `由监控告警自动创建：${lockAlert.content || lockAlert.title || ''}`).slice(0, 4000),
+          category: '故障',
+          priority,
+          status: '待接单',
+          assigneeId: '',
+          assigneeName: '',
+          dispatcherId: user.id,
+          sourceType: 'monitorAlert',
+          sourceId: lockAlert.id,
+          slaHours: ticketSlaHours(priority),
+          slaDeadline: computeTicketSlaDeadline(createdAt, priority),
+          slaStatus: '正常',
+          acceptedAt: '',
+          respondedAt: '',
+          closedAt: '',
+          resolution: '',
+          customerConfirmedAt: '',
+          customerComment: '',
+          createdBy: user.id,
+          createdAt,
+          updatedAt: createdAt
+        };
+        lockDb.tickets = lockDb.tickets || [];
+        lockDb.tickets.push(ticket);
+        lockAlert.ticketId = ticket.id;
+        lockAlert.ticketNo = ticket.ticketNo;
+        appendAuditLog(lockDb, user, 'create', 'ticket', ticket.id, `由监控告警 ${lockAlert.title} 创建工单 ${ticket.ticketNo}`, lockAlert.projectId);
+        createNotification(lockDb, lockAlert.projectId || '', '新工单待接单', `${ticket.ticketNo} ${ticket.title}（${ticket.priority}）已由监控告警创建`, 'info', 'ticket-created', 'ticket', ticket.id);
+        await writeDb(lockDb, { replaceCollections: ['tickets', 'monitorAlerts', 'notifications'] });
+        return { status: 201, ticket };
+      });
+      return json(res, outcome.status, outcome.ticket || { message: outcome.message });
     }
 
     if (req.method === 'GET' && pathname === '/api/search') {
@@ -17995,7 +18427,7 @@ const requestHandler = async (req, res) => {
       const user = requireAdmin(req, res, db);
       if (!user) return;
       const body = await readBody(req);
-      const allowedKeys = ['webIdleLogoutMinutes', 'httpsLoginEnabled', 'httpsPort', 'allowRegistration', 'httpLoginDisabled', 'loginRateLimitMaxAttempts', 'loginRateLimitWindowMinutes', 'loginRateLimitLockMinutes', 'timezoneOffset', 'dailyReportReminderHour', 'weeklyReportReminderDays', 'monthlyReportReminderDays', 'dailyLowHoursThreshold', 'dailyHighHoursThreshold', 'noLogStreakDays', 'projectInactiveDays', 'monitorSampleIntervalMinutes', 'monitorHistoryRetentionDays', 'monitorConsecutiveFailures', 'monitorCpuThreshold', 'monitorMemoryThreshold', 'monitorDiskThreshold', 'monitorTargetAllowlist', 'ssoAutoApproveAllowlist', 'ssoDefaultProjectId'];
+      const allowedKeys = ['webIdleLogoutMinutes', 'httpsLoginEnabled', 'httpsPort', 'allowRegistration', 'httpLoginDisabled', 'loginRateLimitMaxAttempts', 'loginRateLimitWindowMinutes', 'loginRateLimitLockMinutes', 'timezoneOffset', 'dailyReportReminderHour', 'weeklyReportReminderDays', 'monthlyReportReminderDays', 'dailyLowHoursThreshold', 'dailyHighHoursThreshold', 'noLogStreakDays', 'projectInactiveDays', 'monitorSampleIntervalMinutes', 'monitorHistoryRetentionDays', 'monitorConsecutiveFailures', 'monitorCpuThreshold', 'monitorMemoryThreshold', 'monitorDiskThreshold', 'monitorAlertEscalateMinutes', 'serviceReportAutoPushHour', 'monitorTargetAllowlist', 'ssoAutoApproveAllowlist', 'ssoDefaultProjectId'];
       const safeBody = {};
       for (const key of allowedKeys) {
         if (body[key] !== undefined) safeBody[key] = body[key];
@@ -19382,14 +19814,16 @@ async function checkAssetTcp(host, port, timeoutMs = 3000) {
 
 async function checkAssetSnmp(host, asset, timeoutMs = 3000) {
   if (!validateHost(host)) return 'offline';
-  const community = String(asset.snmpCommunity || '').trim();
-  if (!community) return 'offline';
-  const port = parseInt(asset.snmpPort || '161', 10);
+  if (!assetSnmpConfigured(asset)) return 'offline';
+  const client = await createAssetSnmpClient(asset, timeoutMs);
+  if (!client) return 'offline';
   try {
-    const vb = await snmpGetUdp(host, port, community, [1, 3, 6, 1, 2, 1, 1, 3, 0], timeoutMs);
+    const vb = await client.get([1, 3, 6, 1, 2, 1, 1, 3, 0]);
     return vb && vb.value !== undefined && vb.value !== null ? 'online' : 'offline';
   } catch (_) {
     return 'offline';
+  } finally {
+    client.close();
   }
 }
 
@@ -19408,24 +19842,29 @@ function oidMatches(value, expected) {
 
 async function collectAssetSnmpMetrics(asset) {
   const host = String(asset.monitorHost || '').trim();
-  const community = String(asset.snmpCommunity || '').trim();
-  if (!host || !validateHost(host) || !community) return;
-  const port = parseInt(asset.snmpPort || '161', 10);
+  if (!host || !validateHost(host) || !assetSnmpConfigured(asset)) return;
+  let client;
+  try {
+    client = await createAssetSnmpClient(asset, 2000);
+  } catch (_) {
+    return;
+  }
+  if (!client) return;
   const timeoutMs = 2000;
   const metrics = emptySnmpMetrics();
   const nowTs = Date.now();
   try {
-    const up = await snmpGetUdp(host, port, community, [1, 3, 6, 1, 2, 1, 1, 3, 0], timeoutMs);
+    const up = await client.get([1, 3, 6, 1, 2, 1, 1, 3, 0]);
     const ticks = snmpToNumber(up && up.value);
     if (ticks !== null) metrics.uptimeSeconds = Math.floor(ticks / 100);
   } catch (_) {}
   try {
-    const idle = await snmpGetUdp(host, port, community, [1, 3, 6, 1, 4, 1, 2021, 11, 11, 0], timeoutMs);
+    const idle = await client.get([1, 3, 6, 1, 4, 1, 2021, 11, 11, 0]);
     const idlePct = snmpToNumber(idle && idle.value);
     if (idlePct !== null) {
       metrics.cpuPercent = Math.max(0, Math.min(100, 100 - idlePct));
     } else {
-      const loads = await snmpWalkSubtreeUdp(host, port, community, [1, 3, 6, 1, 2, 1, 25, 3, 3, 1, 2], timeoutMs, 16);
+      const loads = await client.walk([1, 3, 6, 1, 2, 1, 25, 3, 3, 1, 2], timeoutMs, 16);
       const nums = loads.map(item => snmpToNumber(item.value)).filter(value => value !== null);
       if (nums.length) metrics.cpuPercent = nums.reduce((sum, value) => sum + value, 0) / nums.length;
     }
@@ -19434,15 +19873,15 @@ async function collectAssetSnmpMetrics(asset) {
   let storageSizes = [];
   let storageUsed = [];
   try {
-    storageTypes = await snmpWalkSubtreeUdp(host, port, community, [1, 3, 6, 1, 2, 1, 25, 2, 3, 1, 2], timeoutMs, 32);
-    storageSizes = await snmpWalkSubtreeUdp(host, port, community, [1, 3, 6, 1, 2, 1, 25, 2, 3, 1, 5], timeoutMs, 32);
-    storageUsed = await snmpWalkSubtreeUdp(host, port, community, [1, 3, 6, 1, 2, 1, 25, 2, 3, 1, 6], timeoutMs, 32);
+    storageTypes = await client.walk([1, 3, 6, 1, 2, 1, 25, 2, 3, 1, 2], timeoutMs, 32);
+    storageSizes = await client.walk([1, 3, 6, 1, 2, 1, 25, 2, 3, 1, 5], timeoutMs, 32);
+    storageUsed = await client.walk([1, 3, 6, 1, 2, 1, 25, 2, 3, 1, 6], timeoutMs, 32);
   } catch (_) {}
   const sizeMap = new Map(storageSizes.map(item => [item.index, snmpToNumber(item.value)]));
   const usedMap = new Map(storageUsed.map(item => [item.index, snmpToNumber(item.value)]));
   try {
-    const total = await snmpGetUdp(host, port, community, [1, 3, 6, 1, 4, 1, 2021, 4, 5, 0], timeoutMs);
-    const avail = await snmpGetUdp(host, port, community, [1, 3, 6, 1, 4, 1, 2021, 4, 6, 0], timeoutMs);
+    const total = await client.get([1, 3, 6, 1, 4, 1, 2021, 4, 5, 0]);
+    const avail = await client.get([1, 3, 6, 1, 4, 1, 2021, 4, 6, 0]);
     const totalN = snmpToNumber(total && total.value);
     const availN = snmpToNumber(avail && avail.value);
     if (totalN && totalN > 0 && availN !== null) {
@@ -19474,13 +19913,13 @@ async function collectAssetSnmpMetrics(asset) {
   }
   if (maxDisk !== null) metrics.diskPercent = Math.max(0, Math.min(100, maxDisk));
   try {
-    const statusList = await snmpWalkSubtreeUdp(host, port, community, [1, 3, 6, 1, 2, 1, 2, 2, 1, 8], timeoutMs, 64);
-    const typeList = await snmpWalkSubtreeUdp(host, port, community, [1, 3, 6, 1, 2, 1, 2, 2, 1, 3], timeoutMs, 64);
-    let inList = await snmpWalkSubtreeUdp(host, port, community, [1, 3, 6, 1, 2, 1, 31, 1, 1, 1, 6], timeoutMs, 64);
-    let outList = await snmpWalkSubtreeUdp(host, port, community, [1, 3, 6, 1, 2, 1, 31, 1, 1, 1, 10], timeoutMs, 64);
+    const statusList = await client.walk([1, 3, 6, 1, 2, 1, 2, 2, 1, 8], timeoutMs, 64);
+    const typeList = await client.walk([1, 3, 6, 1, 2, 1, 2, 2, 1, 3], timeoutMs, 64);
+    let inList = await client.walk([1, 3, 6, 1, 2, 1, 31, 1, 1, 1, 6], timeoutMs, 64);
+    let outList = await client.walk([1, 3, 6, 1, 2, 1, 31, 1, 1, 1, 10], timeoutMs, 64);
     if (!inList.length && !outList.length) {
-      inList = await snmpWalkSubtreeUdp(host, port, community, [1, 3, 6, 1, 2, 1, 2, 2, 1, 10], timeoutMs, 64);
-      outList = await snmpWalkSubtreeUdp(host, port, community, [1, 3, 6, 1, 2, 1, 2, 2, 1, 16], timeoutMs, 64);
+      inList = await client.walk([1, 3, 6, 1, 2, 1, 2, 2, 1, 10], timeoutMs, 64);
+      outList = await client.walk([1, 3, 6, 1, 2, 1, 2, 2, 1, 16], timeoutMs, 64);
     }
     const typeMap = new Map(typeList.map(item => [item.index, snmpToNumber(item.value)]));
     const upIndexes = new Set(statusList.filter(item => snmpToNumber(item.value) === 1).map(item => item.index));
@@ -19518,6 +19957,7 @@ async function collectAssetSnmpMetrics(asset) {
   } catch (_) {}
   metrics.collectedAt = new Date(nowTs).toISOString();
   snmpMetricCache[asset.id] = metrics;
+  client.close();
 }
 
 function monitorSettings(config = {}) {
@@ -19528,8 +19968,21 @@ function monitorSettings(config = {}) {
     consecutiveFailures: normalized.monitorConsecutiveFailures,
     cpuThreshold: normalized.monitorCpuThreshold,
     memoryThreshold: normalized.monitorMemoryThreshold,
-    diskThreshold: normalized.monitorDiskThreshold
+    diskThreshold: normalized.monitorDiskThreshold,
+    escalateMinutes: normalized.monitorAlertEscalateMinutes
   };
+}
+
+// 单资产的生效阈值：资产显式配置优先，未配置回落到系统全局值。
+function resolveAssetMonitorThreshold(asset, metric, settings) {
+  const fieldMap = { cpu: 'monitorCpuThreshold', memory: 'monitorMemoryThreshold', disk: 'monitorDiskThreshold' };
+  const fallbackMap = { cpu: 'cpuThreshold', memory: 'memoryThreshold', disk: 'diskThreshold' };
+  const configured = asset && asset[fieldMap[metric]];
+  const n = Number(configured);
+  if (configured !== undefined && configured !== null && String(configured).trim() !== '' && Number.isFinite(n)) {
+    return Math.min(100, Math.max(1, n));
+  }
+  return settings[fallbackMap[metric]];
 }
 
 function isMaintenanceActive(window, asset, atMs = Date.now()) {
@@ -19701,6 +20154,52 @@ function publishMonitorAlertEvents(db, events) {
   }
 }
 
+// 内网值守夜间/外出时告警容易长时间无人确认：超时未确认的告警升级为严重并再次通知。
+// 升级只发生一次（escalatedAt 幂等），避免每轮调度重复轰炸。
+function escalateStaleMonitorAlerts(db, settings, at = now()) {
+  const minutes = Number(settings && settings.escalateMinutes);
+  if (!Number.isFinite(minutes) || minutes <= 0) return [];
+  const atMs = Date.parse(at);
+  if (!Number.isFinite(atMs)) return [];
+  const thresholdMs = minutes * 60 * 1000;
+  const escalated = [];
+  for (const alert of db.monitorAlerts || []) {
+    if (alert.status !== 'open' || alert.escalatedAt || alert.suppressedReason === 'maintenance') continue;
+    if (isAlertSilenced(alert, atMs)) continue;
+    const firstMs = Date.parse(alert.firstTriggeredAt || alert.createdAt || '');
+    if (!Number.isFinite(firstMs) || atMs - firstMs < thresholdMs) continue;
+    alert.level = 'error';
+    alert.escalatedAt = at;
+    escalated.push(alert);
+  }
+  return escalated;
+}
+
+function publishMonitorAlertEscalations(db, alerts) {
+  for (const alert of alerts) {
+    createNotification(
+      db,
+      alert.projectId || '',
+      `告警升级: ${alert.assetName || alert.assetId}`,
+      `${alert.title} 已超过 ${monitorSettings(db.systemConfig).escalateMinutes} 分钟未确认，已升级为严重`,
+      'error',
+      'monitor-alert',
+      'asset',
+      alert.assetId
+    );
+    broadcastToProject(alert.projectId, {
+      type: 'monitor_alert',
+      assetId: alert.assetId,
+      assetName: alert.assetName,
+      metric: alert.metric,
+      monitorStatus: 'offline',
+      title: `告警升级: ${alert.assetName || alert.assetId}`,
+      message: alert.title,
+      escalated: true
+    });
+  }
+}
+
 async function checkAssetMonitor(asset) {
   if (!asset.monitorEnabled) return { status: 'unknown', metrics: emptySnmpMetrics() };
   const host = String(asset.monitorHost || '').trim();
@@ -19755,6 +20254,7 @@ async function runAssetMonitorScheduler(options = {}) {
     const shouldSample = force || !lastMonitorSampleMs || runAtMs - lastMonitorSampleMs >= settings.sampleIntervalMs;
     const samples = [];
     const events = [];
+    const escalations = escalateStaleMonitorAlerts(db, settings, runAt);
     for (const asset of monitoredAssets) {
       const result = await checkAssetMonitor(asset);
       if (shouldSample) {
@@ -19774,9 +20274,9 @@ async function runAssetMonitorScheduler(options = {}) {
       if (availability) events.push(availability);
       if (shouldSample && asset.monitorType === 'snmp') {
         const thresholdChecks = [
-          evaluateMetricThreshold(db, asset, 'cpu', result.metrics.cpuPercent, settings.cpuThreshold, settings, runAt),
-          evaluateMetricThreshold(db, asset, 'memory', result.metrics.memoryPercent, settings.memoryThreshold, settings, runAt),
-          evaluateMetricThreshold(db, asset, 'disk', result.metrics.diskPercent, settings.diskThreshold, settings, runAt)
+          evaluateMetricThreshold(db, asset, 'cpu', result.metrics.cpuPercent, resolveAssetMonitorThreshold(asset, 'cpu', settings), settings, runAt),
+          evaluateMetricThreshold(db, asset, 'memory', result.metrics.memoryPercent, resolveAssetMonitorThreshold(asset, 'memory', settings), settings, runAt),
+          evaluateMetricThreshold(db, asset, 'disk', result.metrics.diskPercent, resolveAssetMonitorThreshold(asset, 'disk', settings), settings, runAt)
         ];
         thresholdChecks.forEach(item => { if (item) events.push(item); });
       }
@@ -19797,6 +20297,10 @@ async function runAssetMonitorScheduler(options = {}) {
     // 告警状态变更与通知同批落库，避免只写 runtimeState 而丢失告警生命周期。
     if (events.length) {
       publishMonitorAlertEvents(db, events);
+      await writeDb(db, { replaceCollections: ['monitorAlerts', 'notifications'] });
+    }
+    if (escalations.length) {
+      publishMonitorAlertEscalations(db, escalations);
       await writeDb(db, { replaceCollections: ['monitorAlerts', 'notifications'] });
     }
     const finishedAt = now();
@@ -19889,13 +20393,18 @@ async function getAssetSnmpPortMap(asset) {
   const cached = portStatusCache[key];
   if (cached && (Date.now() - cached.timestamp < 120000)) return cached.map;
   const host = String(asset.monitorHost || '').trim();
-  const community = String(asset.snmpCommunity || '').trim();
-  if (!host || !validateHost(host) || !community) return {};
+  if (!host || !validateHost(host) || !assetSnmpConfigured(asset)) return {};
+  let client;
   try {
-    const port = parseInt(asset.snmpPort || '161', 10);
+    client = await createAssetSnmpClient(asset, 4000);
+  } catch (_) {
+    return {};
+  }
+  if (!client) return {};
+  try {
     const [descrList, statusList] = await Promise.all([
-      snmpWalkSubtree(host, port, community, [1, 3, 6, 1, 2, 1, 2, 2, 1, 2], 4000),
-      snmpWalkSubtree(host, port, community, [1, 3, 6, 1, 2, 1, 2, 2, 1, 8], 4000)
+      client.walk([1, 3, 6, 1, 2, 1, 2, 2, 1, 2], 4000),
+      client.walk([1, 3, 6, 1, 2, 1, 2, 2, 1, 8], 4000)
     ]);
     const statusByIndex = new Map(statusList.map(item => [item.index, item.value === 1 ? 'up' : 'down']));
     const map = {};
@@ -19904,7 +20413,7 @@ async function getAssetSnmpPortMap(asset) {
     });
     portStatusCache[key] = { timestamp: Date.now(), map };
     return map;
-  } catch (_) { return {}; }
+  } catch (_) { return {}; } finally { client.close(); }
 }
 
 async function updateLinkPortStatuses() {
@@ -19950,15 +20459,16 @@ async function runTrafficMonitorScheduler() {
     const assetById = new Map(assets.map(a => [a.id, a]));
     const samples = await mapWithConcurrency(relations, 8, async rel => {
       const srcAsset = assetById.get(rel.sourceAssetId);
-      if (!srcAsset || !srcAsset.monitorHost || !srcAsset.snmpCommunity) return null;
+      if (!srcAsset || !assetSnmpConfigured(srcAsset)) return null;
       const host = String(srcAsset.monitorHost || '').trim();
-      const community = String(srcAsset.snmpCommunity || '').trim();
-      if (!host || !validateHost(host) || !community) return null;
-      const port = parseInt(srcAsset.snmpPort || '161', 10);
+      if (!host || !validateHost(host)) return null;
+      let client;
       try {
+        client = await createAssetSnmpClient(srcAsset, 2000);
+        if (!client) return null;
         const [inVb, outVb] = await Promise.all([
-          snmpGetUdp(host, port, community, [1, 3, 6, 1, 2, 1, 31, 1, 1, 1, 6, 1], 2000),
-          snmpGetUdp(host, port, community, [1, 3, 6, 1, 2, 1, 31, 1, 1, 1, 10, 1], 2000)
+          client.get([1, 3, 6, 1, 2, 1, 31, 1, 1, 1, 6, 1]),
+          client.get([1, 3, 6, 1, 2, 1, 31, 1, 1, 1, 10, 1])
         ]);
         return {
           rel,
@@ -19966,7 +20476,7 @@ async function runTrafficMonitorScheduler() {
           outOctets: outVb && Number.isFinite(Number(outVb.value)) ? Number(outVb.value) : undefined,
           nowTs: Date.now()
         };
-      } catch (_) { return null; }
+      } catch (_) { return null; } finally { if (client) client.close(); }
     });
     // 并发采集后按原始顺序合并，保证同一资产+端口的并发写入结果与串行一致。
     for (const sample of samples) {

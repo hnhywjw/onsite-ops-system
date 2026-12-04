@@ -2153,6 +2153,7 @@ async function main() {
   assert(openIncident.status === 201, '创建处理中故障失败');
   const serviceReport = await request(`/api/reports/service/${projectId}?period=month`, { headers: { cookie } });
   assert(serviceReport.status === 200, '读取服务报告失败');
+  assert(String(serviceReport.data || '').includes('设备可用率') && String(serviceReport.data || '').includes('监控告警'), '服务报告应包含监控可用性统计');
   const openStatMatch = /未闭环故障<\/span><strong>(\d+)\s*\/\s*(\d+)</.exec(String(serviceReport.data || ''));
   assert(openStatMatch, '服务报告应包含未闭环故障统计');
   assert(Number(openStatMatch[1]) < Number(openStatMatch[2]), '已恢复故障不应计入未闭环故障数');
@@ -3276,6 +3277,17 @@ async function main() {
   });
   assert(monitorAsset.status === 201, `创建监控回归资产失败: ${JSON.stringify(monitorAsset.data)}`);
   const monitorAssetId = monitorAsset.data.id;
+  // 资产级阈值：合法值应持久化，越界值必须拒绝。
+  const thresholdPut = await request(`/api/assets/${monitorAssetId}`, {
+    method: 'PUT', headers: { cookie, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: monitorAssetName, type: '服务器', projectId, monitorEnabled: true, monitorType: 'tcp', monitorHost: '127.0.0.1', monitorPort: 1, monitorCpuThreshold: 70, monitorMemoryThreshold: 75, monitorDiskThreshold: 80 })
+  });
+  assert(thresholdPut.status === 200 && String(thresholdPut.data.monitorCpuThreshold) === '70' && String(thresholdPut.data.monitorMemoryThreshold) === '75' && String(thresholdPut.data.monitorDiskThreshold) === '80', `资产级阈值保存失败: ${JSON.stringify(thresholdPut.data)}`);
+  const badThresholdPut = await request(`/api/assets/${monitorAssetId}`, {
+    method: 'PUT', headers: { cookie, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: monitorAssetName, type: '服务器', projectId, monitorCpuThreshold: 150 })
+  });
+  assert(badThresholdPut.status === 400, '资产级阈值越界应返回 400');
   const monitorRun = await runMonitorNow(cookie, [monitorAssetId]);
   assert(monitorRun.status === 200 && monitorRun.data.sampled === true, `手动采集失败: ${JSON.stringify(monitorRun.data)}`);
   const monitorHistory = await request(`/api/monitor/history?assetId=${encodeURIComponent(monitorAssetId)}&range=1h`, { headers: { cookie } });
@@ -3318,6 +3330,24 @@ async function main() {
     body: JSON.stringify({ reason: '回归人工恢复' })
   });
   assert(resolveAlert.status === 200 && resolveAlert.data.status === 'resolved', '告警恢复标记失败');
+
+  // 告警转工单：锁内去重，重复转单必须返回 409，且工单来源可追溯。
+  const alertTicket = await request(`/api/monitor/alerts/${availabilityAlert.id}/ticket`, {
+    method: 'POST', headers: { cookie, 'Content-Type': 'application/json' }, body: JSON.stringify({})
+  });
+  assert(alertTicket.status === 201 && alertTicket.data.ticketNo && alertTicket.data.sourceType === 'monitorAlert', `告警转工单失败: ${JSON.stringify(alertTicket.data)}`);
+  const alertTicketId = alertTicket.data.id;
+  const alertTicketDuplicate = await request(`/api/monitor/alerts/${availabilityAlert.id}/ticket`, {
+    method: 'POST', headers: { cookie, 'Content-Type': 'application/json' }, body: JSON.stringify({})
+  });
+  assert(alertTicketDuplicate.status === 409, '重复转工单应返回 409');
+  const alertsAfterTicket = await request(`/api/monitor/alerts?assetId=${encodeURIComponent(monitorAssetId)}&all=1`, { headers: { cookie } });
+  const ticketedAlert = (alertsAfterTicket.data.data || []).find(item => item.id === availabilityAlert.id);
+  assert(ticketedAlert?.ticketId === alertTicketId && ticketedAlert?.ticketNo === alertTicket.data.ticketNo, '告警未回写工单号');
+  const ticketAudit = await request('/api/audit-logs?all=1', { headers: { cookie } });
+  assert(hasAuditLogForTarget(ticketAudit.data.data, 'create', 'ticket', alertTicketId, '监控告警'), '告警转工单未写入审计日志');
+  const deleteAlertTicket = await request(`/api/tickets/${alertTicketId}`, { method: 'DELETE', headers: { cookie } });
+  assert(deleteAlertTicket.status === 200, '清理告警转工单失败');
 
   const maintenanceAsset = await request('/api/assets', {
     method: 'POST', headers: { cookie, 'Content-Type': 'application/json' },
@@ -3485,6 +3515,31 @@ async function main() {
     })
   });
   assert(noSnmpAsset.status === 201 && noSnmpAsset.data.hasSnmpCommunity === false, '未填写 SNMP 团体字时不应默认 public');
+  // SNMP v3：用户名与密钥按安全级别校验，密钥不回显明文。
+  const v3MissingUser = await request('/api/assets', {
+    method: 'POST', headers: { cookie, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      name: `SNMPv3缺用户名-${Date.now()}`, type: '网络设备', projectId, brand: '测', model: '测', serialNumber: `SN-V3-${Date.now()}`,
+      status: '使用中', maintainExpiryDate: '2027-12-31', monitorEnabled: true, monitorType: 'snmp', monitorHost: '10.255.255.253', snmpVersion: 'v3'
+    })
+  });
+  assert(v3MissingUser.status === 400, 'SNMP v3 缺用户名应返回 400');
+  const v3Asset = await request('/api/assets', {
+    method: 'POST', headers: { cookie, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      name: `SNMPv3回归-${Date.now()}`, type: '网络设备', projectId, brand: '测', model: '测', serialNumber: `SN-V3OK-${Date.now()}`,
+      status: '使用中', maintainExpiryDate: '2027-12-31', monitorEnabled: true, monitorType: 'snmp', monitorHost: '10.255.255.253',
+      snmpVersion: 'v3', snmpV3User: 'regression-user', snmpV3SecurityLevel: 'authPriv',
+      snmpV3AuthPassword: 'Authpass123', snmpV3PrivPassword: 'Privpass123'
+    })
+  });
+  assert(v3Asset.status === 201 && v3Asset.data.snmpVersion === 'v3' && v3Asset.data.snmpV3User === 'regression-user', `SNMP v3 资产创建失败: ${JSON.stringify(v3Asset.data)}`);
+  assert(v3Asset.data.snmpV3AuthPassword === undefined && v3Asset.data.hasSnmpV3AuthPassword === true, 'SNMP v3 认证密码不应回显明文');
+  assert(v3Asset.data.snmpV3PrivPassword === undefined && v3Asset.data.hasSnmpV3PrivPassword === true, 'SNMP v3 加密密码不应回显明文');
+  const v3AssetList = await request('/api/assets?all=1', { headers: { cookie } });
+  const v3AssetRow = (v3AssetList.data.data || []).find(item => item.id === v3Asset.data.id);
+  assert(v3AssetList.status === 200 && v3AssetRow?.snmpVersion === 'v3' && v3AssetRow?.snmpV3AuthPassword === undefined, 'SNMP v3 列表不应回显认证密码');
+  await request(`/api/assets/${v3Asset.data.id}`, { method: 'DELETE', headers: { cookie } });
   const noSnmpPut = await request(`/api/assets/${noSnmpAsset.data.id}`, {
     method: 'PUT', headers: { cookie, 'Content-Type': 'application/json' },
     body: JSON.stringify({ name: noSnmpName, type: '网络设备', projectId, monitorEnabled: true, monitorType: 'snmp', monitorHost: '10.255.255.253', snmpCommunity: '' })

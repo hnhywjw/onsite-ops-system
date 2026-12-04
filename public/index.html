@@ -1658,6 +1658,32 @@
         <label id="edAssetSnmpCommunityLabel" style="display:none;">SNMP 团体字<input id="edAssetSnmpCommunity" placeholder="选填，留空保持原值" /></label>
         <label id="edAssetSnmpClearLabel" style="display:none;flex-direction:row;align-items:center;gap:8px;"><input id="edAssetSnmpClear" type="checkbox" style="width:auto;" />清除已保存的团体字</label>
         <label id="edAssetSnmpPortLabel" style="display:none;">SNMP 端口<input id="edAssetSnmpPort" type="number" placeholder="默认: 161" /></label>
+        <label id="edAssetSnmpVersionLabel" style="display:none;">SNMP 版本
+          <select id="edAssetSnmpVersion">
+            <option value="v1">v1</option>
+            <option value="v2c" selected>v2c</option>
+            <option value="v3">v3</option>
+          </select>
+        </label>
+        <label id="edAssetSnmpV3UserLabel" style="display:none;">v3 用户名<input id="edAssetSnmpV3User" maxlength="128" /></label>
+        <label id="edAssetSnmpV3LevelLabel" style="display:none;">v3 安全级别
+          <select id="edAssetSnmpV3SecurityLevel">
+            <option value="noAuthNoPriv">无认证/不加密</option>
+            <option value="authNoPriv" selected>认证/不加密</option>
+            <option value="authPriv">认证/加密</option>
+          </select>
+        </label>
+        <label id="edAssetSnmpV3AuthProtocolLabel" style="display:none;">认证协议
+          <select id="edAssetSnmpV3AuthProtocol"><option value="sha" selected>SHA</option><option value="md5">MD5</option></select>
+        </label>
+        <label id="edAssetSnmpV3AuthPasswordLabel" style="display:none;">认证密码<input id="edAssetSnmpV3AuthPassword" type="password" autocomplete="new-password" placeholder="留空保持原值" /></label>
+        <label id="edAssetSnmpV3PrivProtocolLabel" style="display:none;">加密协议
+          <select id="edAssetSnmpV3PrivProtocol"><option value="aes" selected>AES</option><option value="des">DES</option></select>
+        </label>
+        <label id="edAssetSnmpV3PrivPasswordLabel" style="display:none;">加密密码<input id="edAssetSnmpV3PrivPassword" type="password" autocomplete="new-password" placeholder="留空保持原值" /></label>
+        <label>CPU 告警阈值(%)<input id="edAssetMonitorCpuThreshold" type="number" min="1" max="100" step="1" placeholder="留空沿用全局" /></label>
+        <label>内存告警阈值(%)<input id="edAssetMonitorMemoryThreshold" type="number" min="1" max="100" step="1" placeholder="留空沿用全局" /></label>
+        <label>磁盘告警阈值(%)<input id="edAssetMonitorDiskThreshold" type="number" min="1" max="100" step="1" placeholder="留空沿用全局" /></label>
       </div>
       <div id="assetEditMessage" style="margin:8px 0;font-size:13px;"></div>
       <div class="btn-row">
@@ -2903,8 +2929,34 @@
                 </label>
                 <label><span>监控地址/IP</span><input name="monitorHost" placeholder="例：192.168.1.1" style="width:160px;" /></label>
                 <label id="assetMonitorPortLabel" style="display:none;"><span>端口号</span><input name="monitorPort" type="number" placeholder="例：80" style="width:80px;" /></label>
+                 <label id="assetSnmpVersionLabel" style="display:none;"><span>SNMP 版本</span>
+                  <select name="snmpVersion" id="assetSnmpVersion" style="width:100px;">
+                    <option value="v1">v1</option>
+                    <option value="v2c" selected>v2c</option>
+                    <option value="v3">v3</option>
+                  </select>
+                </label>
                  <label id="assetSnmpCommunityLabel" style="display:none;"><span>SNMP 团体字</span><input name="snmpCommunity" placeholder="选填，不默认填写" style="width:130px;" /></label>
                 <label id="assetSnmpPortLabel" style="display:none;"><span>SNMP 端口</span><input name="snmpPort" type="number" placeholder="161" style="width:80px;" /></label>
+                <label id="assetSnmpV3UserLabel" style="display:none;"><span>v3 用户名</span><input name="snmpV3User" maxlength="128" style="width:130px;" /></label>
+                <label id="assetSnmpV3LevelLabel" style="display:none;"><span>v3 安全级别</span>
+                  <select name="snmpV3SecurityLevel" id="assetSnmpV3SecurityLevel" style="width:140px;">
+                    <option value="noAuthNoPriv">无认证/不加密</option>
+                    <option value="authNoPriv" selected>认证/不加密</option>
+                    <option value="authPriv">认证/加密</option>
+                  </select>
+                </label>
+                <label id="assetSnmpV3AuthProtocolLabel" style="display:none;"><span>认证协议</span>
+                  <select name="snmpV3AuthProtocol" style="width:100px;"><option value="sha" selected>SHA</option><option value="md5">MD5</option></select>
+                </label>
+                <label id="assetSnmpV3AuthPasswordLabel" style="display:none;"><span>认证密码</span><input name="snmpV3AuthPassword" type="password" autocomplete="new-password" style="width:130px;" /></label>
+                <label id="assetSnmpV3PrivProtocolLabel" style="display:none;"><span>加密协议</span>
+                  <select name="snmpV3PrivProtocol" style="width:100px;"><option value="aes" selected>AES</option><option value="des">DES</option></select>
+                </label>
+                <label id="assetSnmpV3PrivPasswordLabel" style="display:none;"><span>加密密码</span><input name="snmpV3PrivPassword" type="password" autocomplete="new-password" style="width:130px;" /></label>
+                <label><span>CPU 阈值(%)</span><input name="monitorCpuThreshold" type="number" min="1" max="100" step="1" placeholder="留空沿用全局" style="width:110px;" /></label>
+                <label><span>内存阈值(%)</span><input name="monitorMemoryThreshold" type="number" min="1" max="100" step="1" placeholder="留空沿用全局" style="width:110px;" /></label>
+                <label><span>磁盘阈值(%)</span><input name="monitorDiskThreshold" type="number" min="1" max="100" step="1" placeholder="留空沿用全局" style="width:110px;" /></label>
               </div>
 
               <div class="full" style="display:flex;gap:8px;align-items:center;margin-bottom:12px;">
@@ -3096,6 +3148,7 @@
                   <option value="acknowledged">已确认</option>
                   <option value="resolved">已恢复</option>
                 </select>
+                <button class="secondary" id="monitorDesktopNotifyBtn" type="button" style="font-size:13px;padding:6px 12px;">开启桌面通知</button>
                 <button class="secondary" id="monitorAlertRefreshBtn" type="button" style="font-size:13px;padding:6px 12px;">刷新</button>
               </div>
             </div>
@@ -3952,6 +4005,12 @@
             <button class="secondary" id="serviceReportSignoffBtn" type="button" data-editor-only="true">发起客户签收</button>
           </div>
           <div class="muted" style="font-size:12px;">报告页内置打印样式，可直接使用浏览器「打印 / 另存为 PDF」。</div>
+          <div class="toolbar" style="margin-top:12px;align-items:center;gap:8px;">
+            <label style="font-size:13px;color:#374151;">月初自动推送（时）<input id="serviceReportAutoPushHour" type="number" min="-1" max="23" step="1" style="width:90px;margin-left:6px;" /></label>
+            <button class="secondary" id="saveServiceReportAutoPushBtn" type="button" style="font-size:13px;padding:6px 12px;">保存</button>
+          </div>
+          <div class="muted" style="font-size:12px;">每月 1-7 日达到该时间后，为尚无签收记录的项目自动发起上月服务报告签收；填 -1 关闭自动推送。</div>
+          <div id="serviceReportAutoPushMessage"></div>
         </div>
         <div class="card" style="margin-bottom:16px;">
           <h3 style="margin-top:0;">报告签收记录</h3>
@@ -4286,7 +4345,12 @@
                 <span>磁盘阈值（%）</span>
                 <input id="monitorDiskThreshold" type="number" min="1" max="100" step="1" />
               </label>
+              <label>
+                <span>未确认升级（分钟）</span>
+                <input id="monitorAlertEscalateMinutes" type="number" min="0" max="1440" step="1" />
+              </label>
             </div>
+            <div class="muted" style="margin-top:8px;">未确认告警超过该时长将自动升级为严重并再次通知，填 0 关闭自动升级。</div>
             <div class="system-actions" style="margin-top: 16px;">
               <button class="primary" id="saveMonitorThresholdsBtn" type="button">保存设置</button>
             </div>
@@ -4931,6 +4995,43 @@
       renderAlertList();
     }
 
+    let alertAudioContext = null;
+    function playAlertBeep() {
+      try {
+        const Ctx = window.AudioContext || window.webkitAudioContext;
+        if (!Ctx) return;
+        alertAudioContext = alertAudioContext || new Ctx();
+        if (alertAudioContext.state === 'suspended') alertAudioContext.resume().catch(() => {});
+        const oscillator = alertAudioContext.createOscillator();
+        const gain = alertAudioContext.createGain();
+        oscillator.type = 'sine';
+        oscillator.frequency.value = 880;
+        gain.gain.setValueAtTime(0.08, alertAudioContext.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.0001, alertAudioContext.currentTime + 0.4);
+        oscillator.connect(gain).connect(alertAudioContext.destination);
+        oscillator.start();
+        oscillator.stop(alertAudioContext.currentTime + 0.4);
+      } catch (_) {}
+    }
+
+    function notifyDesktopAlert(msg) {
+      playAlertBeep();
+      // 桌面通知需要用户显式授权；未授权时静默跳过，保留页面内弹窗与提示音。
+      if (!('Notification' in window) || Notification.permission !== 'granted') return;
+      if (document.visibilityState === 'visible') return;
+      try {
+        const notification = new Notification(msg.title || '监控告警', {
+          body: msg.message || '',
+          tag: `monitor-alert-${msg.assetId || ''}`,
+          renotify: true
+        });
+        notification.onclick = () => {
+          try { window.focus(); } catch (_) {}
+          notification.close();
+        };
+      } catch (_) {}
+    }
+
     function dismissAlert(assetId) {
       if (state.dismissedAlertIds) state.dismissedAlertIds.add(assetId);
       state.activeAlerts = state.activeAlerts.filter(a => a.assetId !== assetId);
@@ -5040,6 +5141,7 @@
               addAlert(msg);
               if (msg.monitorStatus === 'offline') {
                 showToast(msg.title, 'error');
+                notifyDesktopAlert(msg);
               }
               if (state.topoMonitorStatus && msg.assetId) {
                 state.topoMonitorStatus[msg.assetId] = { status: msg.monitorStatus, lastCheck: Date.now() };
@@ -10246,6 +10348,10 @@
       if (monitorMemoryInput) monitorMemoryInput.value = String(Number(state.systemConfig?.monitorMemoryThreshold ?? 90));
       const monitorDiskInput = document.getElementById('monitorDiskThreshold');
       if (monitorDiskInput) monitorDiskInput.value = String(Number(state.systemConfig?.monitorDiskThreshold ?? 90));
+      const monitorEscalateInput = document.getElementById('monitorAlertEscalateMinutes');
+      if (monitorEscalateInput) monitorEscalateInput.value = String(Number(state.systemConfig?.monitorAlertEscalateMinutes ?? 30));
+      const serviceReportAutoPushInput = document.getElementById('serviceReportAutoPushHour');
+      if (serviceReportAutoPushInput) serviceReportAutoPushInput.value = String(Number(state.systemConfig?.serviceReportAutoPushHour ?? -1));
       const monitorTargetAllowlistInput = document.getElementById('monitorTargetAllowlist');
       if (monitorTargetAllowlistInput) monitorTargetAllowlistInput.value = String(state.systemConfig?.monitorTargetAllowlist || '');
       const ssoAllowlistInput = document.getElementById('ssoAutoApproveAllowlist');
@@ -10528,7 +10634,9 @@
       document.getElementById('assetSubmitBtn').textContent = '保存资产';
       document.getElementById('assetMonitorEnabled').checked = false;
       document.getElementById('assetMonitorType').value = 'ping';
-      document.getElementById('assetMonitorPortLabel').style.display = 'none';
+      document.getElementById('assetSnmpVersion').value = 'v2c';
+      document.getElementById('assetSnmpV3SecurityLevel').value = 'authNoPriv';
+      toggleMonitorPort();
     }
 
     function resetLogForm() {
@@ -11124,6 +11232,11 @@
           actions.push(`<button class="secondary" data-monitor-alert="resolve" data-id="${attrEsc(item.id)}" type="button">恢复</button>`);
           actions.push(`<button class="secondary" data-monitor-alert="silence" data-id="${attrEsc(item.id)}" type="button">静默</button>`);
         }
+        if (item.ticketId) {
+          actions.push(`<span class="muted" style="font-size:12px;">工单 ${esc(item.ticketNo || '-')}</span>`);
+        } else {
+          actions.push(`<button class="secondary" data-monitor-alert="ticket" data-id="${attrEsc(item.id)}" type="button">转工单</button>`);
+        }
         return `<tr>
           <td>${esc(item.title || '-')}<div class="muted" style="font-size:11px;">${esc(item.content || '')}</div></td>
           <td>${esc(item.assetName || '-')}</td>
@@ -11346,6 +11459,21 @@
       document.getElementById('monitorAlertNote').value = '';
       document.getElementById('monitorAlertMessage').textContent = '';
       openModal('monitorAlertModal');
+    }
+
+    async function createTicketFromMonitorAlert(alertId, button) {
+      if (button) button.disabled = true;
+      try {
+        const result = await api(`/api/monitor/alerts/${encodeURIComponent(alertId)}/ticket`, { method: 'POST', body: JSON.stringify({}) });
+        const ticketNo = result && result.ticketNo ? result.ticketNo : '';
+        await loadBaseData();
+        renderMonitorPanel();
+        showToast(ticketNo ? `已创建工单 ${ticketNo}` : '已创建工单');
+      } catch (error) {
+        showToast(error.message, 'error');
+      } finally {
+        if (button) button.disabled = false;
+      }
     }
 
     async function submitMonitorAlertAction() {
@@ -11622,6 +11750,20 @@
       snmpInput.placeholder = asset.hasSnmpCommunity ? '已配置，留空保持原值' : '选填';
       document.getElementById('edAssetSnmpClear').checked = false;
       document.getElementById('edAssetSnmpPort').value = asset.snmpPort || '161';
+      document.getElementById('edAssetSnmpVersion').value = asset.snmpVersion || 'v2c';
+      document.getElementById('edAssetSnmpV3User').value = asset.snmpV3User || '';
+      document.getElementById('edAssetSnmpV3SecurityLevel').value = asset.snmpV3SecurityLevel || 'authNoPriv';
+      document.getElementById('edAssetSnmpV3AuthProtocol').value = asset.snmpV3AuthProtocol || 'sha';
+      document.getElementById('edAssetSnmpV3PrivProtocol').value = asset.snmpV3PrivProtocol || 'aes';
+      const authPwdInput = document.getElementById('edAssetSnmpV3AuthPassword');
+      authPwdInput.value = '';
+      authPwdInput.placeholder = asset.hasSnmpV3AuthPassword ? '已配置，留空保持原值' : '请输入认证密码';
+      const privPwdInput = document.getElementById('edAssetSnmpV3PrivPassword');
+      privPwdInput.value = '';
+      privPwdInput.placeholder = asset.hasSnmpV3PrivPassword ? '已配置，留空保持原值' : '请输入加密密码';
+      document.getElementById('edAssetMonitorCpuThreshold').value = asset.monitorCpuThreshold ?? '';
+      document.getElementById('edAssetMonitorMemoryThreshold').value = asset.monitorMemoryThreshold ?? '';
+      document.getElementById('edAssetMonitorDiskThreshold').value = asset.monitorDiskThreshold ?? '';
       toggleEdMonitorPort();
       fillSelect('edAssetProjectId', state.projects);
       document.getElementById('edAssetProjectId').value = asset.projectId || '';
@@ -14503,7 +14645,17 @@
         monitorPort: document.getElementById('edAssetMonitorPort').value.trim(),
         snmpCommunity: document.getElementById('edAssetSnmpCommunity').value.trim(),
         clearSnmpCommunity: document.getElementById('edAssetSnmpClear').checked,
-        snmpPort: document.getElementById('edAssetSnmpPort').value.trim()
+        snmpPort: document.getElementById('edAssetSnmpPort').value.trim(),
+        snmpVersion: document.getElementById('edAssetSnmpVersion').value,
+        snmpV3User: document.getElementById('edAssetSnmpV3User').value.trim(),
+        snmpV3SecurityLevel: document.getElementById('edAssetSnmpV3SecurityLevel').value,
+        snmpV3AuthProtocol: document.getElementById('edAssetSnmpV3AuthProtocol').value,
+        snmpV3PrivProtocol: document.getElementById('edAssetSnmpV3PrivProtocol').value,
+        snmpV3AuthPassword: document.getElementById('edAssetSnmpV3AuthPassword').value,
+        snmpV3PrivPassword: document.getElementById('edAssetSnmpV3PrivPassword').value,
+        monitorCpuThreshold: document.getElementById('edAssetMonitorCpuThreshold').value.trim(),
+        monitorMemoryThreshold: document.getElementById('edAssetMonitorMemoryThreshold').value.trim(),
+        monitorDiskThreshold: document.getElementById('edAssetMonitorDiskThreshold').value.trim()
       };
       if (!data.name) { document.getElementById('assetEditMessage').textContent = '资产名称不能为空'; document.getElementById('assetEditMessage').className = 'message error'; return; }
       if (data.monitorEnabled && !data.monitorHost) { document.getElementById('assetEditMessage').textContent = '启用监控时必须填写监控地址'; document.getElementById('assetEditMessage').className = 'message error'; return; }
@@ -14831,6 +14983,18 @@
     });
 
     document.getElementById('monitorAlertStatusFilter').addEventListener('change', renderMonitorAlerts);
+    document.getElementById('monitorDesktopNotifyBtn').addEventListener('click', async () => {
+      if (!('Notification' in window)) {
+        showToast('当前浏览器不支持桌面通知', 'error');
+        return;
+      }
+      try {
+        const permission = await Notification.requestPermission();
+        showToast(permission === 'granted' ? '桌面通知已开启' : '桌面通知未获授权', permission === 'granted' ? 'success' : 'error');
+      } catch (error) {
+        showToast(error.message || '桌面通知授权失败', 'error');
+      }
+    });
     document.getElementById('monitorAlertRefreshBtn').addEventListener('click', async () => {
       try {
         await loadBaseData();
@@ -14859,7 +15023,12 @@
     });
     document.getElementById('monitorAlertTable').addEventListener('click', event => {
       const button = event.target.closest('button[data-monitor-alert]');
-      if (button) openMonitorAlertAction(button.dataset.id, button.dataset.monitorAlert);
+      if (!button) return;
+      if (button.dataset.monitorAlert === 'ticket') {
+        createTicketFromMonitorAlert(button.dataset.id, button);
+        return;
+      }
+      openMonitorAlertAction(button.dataset.id, button.dataset.monitorAlert);
     });
     document.getElementById('monitorAlertSaveBtn').addEventListener('click', submitMonitorAlertAction);
     document.getElementById('monitorAlertModal').addEventListener('click', function(e) { if (e.target === this) closeModal('monitorAlertModal'); });
@@ -15707,6 +15876,27 @@
       window.open(`/api/reports/service/${encodeURIComponent(projectId)}?period=${encodeURIComponent(period)}`, '_blank', 'noopener');
     });
     document.getElementById('serviceReportProject').addEventListener('change', renderReportSignoffs);
+    document.getElementById('saveServiceReportAutoPushBtn').addEventListener('click', async event => {
+      const input = document.getElementById('serviceReportAutoPushHour');
+      const value = Number(input?.value);
+      if (!Number.isFinite(value) || value < -1 || value > 23) {
+        setMessage('serviceReportAutoPushMessage', '自动推送小时需在 -1 到 23 之间', 'error');
+        input?.focus();
+        return;
+      }
+      const button = event.currentTarget;
+      button.disabled = true;
+      try {
+        const result = await api('/api/system/settings', { method: 'POST', body: JSON.stringify({ serviceReportAutoPushHour: Math.round(value) }) });
+        state.systemConfig = result.systemConfig || state.systemConfig;
+        renderSystemSettings();
+        setMessage('serviceReportAutoPushMessage', Math.round(value) < 0 ? '已关闭服务报告自动推送' : `已设置每月 1-7 日 ${Math.round(value)} 点后自动推送`);
+      } catch (error) {
+        setMessage('serviceReportAutoPushMessage', error.message, 'error');
+      } finally {
+        button.disabled = false;
+      }
+    });
     document.getElementById('serviceReportSignoffBtn').addEventListener('click', async event => {
       const projectId = document.getElementById('serviceReportProject').value;
       if (!projectId) {
@@ -16249,7 +16439,8 @@
         ['monitorConsecutiveFailures', 1, 10, '连续失败次数'],
         ['monitorCpuThreshold', 1, 100, 'CPU 阈值'],
         ['monitorMemoryThreshold', 1, 100, '内存阈值'],
-        ['monitorDiskThreshold', 1, 100, '磁盘阈值']
+        ['monitorDiskThreshold', 1, 100, '磁盘阈值'],
+        ['monitorAlertEscalateMinutes', 0, 1440, '未确认升级分钟数']
       ];
       const payload = {};
       for (const [key, min, max, label] of fields) {
@@ -16747,6 +16938,13 @@
       data.monitorPort = (document.querySelector('[name="monitorPort"]') || {}).value || '';
       data.snmpCommunity = (document.querySelector('[name="snmpCommunity"]') || {}).value || '';
       data.snmpPort = (document.querySelector('[name="snmpPort"]') || {}).value || '161';
+      data.snmpVersion = document.getElementById('assetSnmpVersion').value;
+      data.snmpV3User = (document.querySelector('[name="snmpV3User"]') || {}).value || '';
+      data.snmpV3SecurityLevel = document.getElementById('assetSnmpV3SecurityLevel').value;
+      data.snmpV3AuthProtocol = (document.querySelector('[name="snmpV3AuthProtocol"]') || {}).value || 'sha';
+      data.snmpV3PrivProtocol = (document.querySelector('[name="snmpV3PrivProtocol"]') || {}).value || 'aes';
+      data.snmpV3AuthPassword = (document.querySelector('[name="snmpV3AuthPassword"]') || {}).value || '';
+      data.snmpV3PrivPassword = (document.querySelector('[name="snmpV3PrivPassword"]') || {}).value || '';
       if (data.monitorEnabled && !String(data.monitorHost || '').trim()) {
         setMessage('assetMessage', '启用监控时必须填写监控地址', 'error');
         return;
@@ -16914,8 +17112,11 @@
     function toggleMonitorPort() {
       const type = document.getElementById('assetMonitorType').value;
       document.getElementById('assetMonitorPortLabel').style.display = type === 'tcp' ? '' : 'none';
-      document.getElementById('assetSnmpCommunityLabel').style.display = type === 'snmp' ? '' : 'none';
-      document.getElementById('assetSnmpPortLabel').style.display = type === 'snmp' ? '' : 'none';
+      const showSnmp = type === 'snmp' ? '' : 'none';
+      document.getElementById('assetSnmpVersionLabel').style.display = showSnmp;
+      document.getElementById('assetSnmpCommunityLabel').style.display = showSnmp;
+      document.getElementById('assetSnmpPortLabel').style.display = showSnmp;
+      toggleSnmpV3Fields('asset');
     }
     function toggleEdMonitorPort() {
       const type = document.getElementById('edAssetMonitorType').value;
@@ -16924,9 +17125,38 @@
       document.getElementById('edAssetSnmpCommunityLabel').style.display = showSnmp;
       document.getElementById('edAssetSnmpClearLabel').style.display = type === 'snmp' ? 'flex' : 'none';
       document.getElementById('edAssetSnmpPortLabel').style.display = type === 'snmp' ? '' : 'none';
+      document.getElementById('edAssetSnmpVersionLabel').style.display = showSnmp;
+      toggleSnmpV3Fields('edAsset');
+    }
+    function toggleSnmpV3Fields(prefix) {
+      const isEdit = prefix === 'edAsset';
+      const type = document.getElementById(isEdit ? 'edAssetMonitorType' : 'assetMonitorType').value;
+      const version = document.getElementById(isEdit ? 'edAssetSnmpVersion' : 'assetSnmpVersion').value;
+      const level = document.getElementById(isEdit ? 'edAssetSnmpV3SecurityLevel' : 'assetSnmpV3SecurityLevel').value;
+      const showV3 = type === 'snmp' && version === 'v3';
+      const showAuth = showV3 && level !== 'noAuthNoPriv';
+      const showPriv = showV3 && level === 'authPriv';
+      const set = (id, visible) => { const el = document.getElementById(id); if (el) el.style.display = visible ? '' : 'none'; };
+      set(isEdit ? 'edAssetSnmpV3UserLabel' : 'assetSnmpV3UserLabel', showV3);
+      set(isEdit ? 'edAssetSnmpV3LevelLabel' : 'assetSnmpV3LevelLabel', showV3);
+      set(isEdit ? 'edAssetSnmpV3AuthProtocolLabel' : 'assetSnmpV3AuthProtocolLabel', showAuth);
+      set(isEdit ? 'edAssetSnmpV3AuthPasswordLabel' : 'assetSnmpV3AuthPasswordLabel', showAuth);
+      set(isEdit ? 'edAssetSnmpV3PrivProtocolLabel' : 'assetSnmpV3PrivProtocolLabel', showPriv);
+      set(isEdit ? 'edAssetSnmpV3PrivPasswordLabel' : 'assetSnmpV3PrivPasswordLabel', showPriv);
+      // v3 不需要团体字，隐藏可避免用户误填造成双份凭据。
+      const communityEl = document.getElementById(isEdit ? 'edAssetSnmpCommunityLabel' : 'assetSnmpCommunityLabel');
+      if (communityEl) communityEl.style.display = type === 'snmp' && !showV3 ? '' : 'none';
+      if (isEdit) {
+        const clearEl = document.getElementById('edAssetSnmpClearLabel');
+        if (clearEl) clearEl.style.display = type === 'snmp' && !showV3 ? 'flex' : 'none';
+      }
     }
     document.getElementById('assetMonitorType').addEventListener('change', toggleMonitorPort);
     document.getElementById('edAssetMonitorType').addEventListener('change', toggleEdMonitorPort);
+    document.getElementById('assetSnmpVersion').addEventListener('change', () => toggleSnmpV3Fields('asset'));
+    document.getElementById('edAssetSnmpVersion').addEventListener('change', () => toggleSnmpV3Fields('edAsset'));
+    document.getElementById('assetSnmpV3SecurityLevel').addEventListener('change', () => toggleSnmpV3Fields('asset'));
+    document.getElementById('edAssetSnmpV3SecurityLevel').addEventListener('change', () => toggleSnmpV3Fields('edAsset'));
 
     document.getElementById('inspectionPlanForm').addEventListener('submit', event => withSubmitLock(event, async () => {
       const data = Object.fromEntries(new FormData(event.target).entries());
