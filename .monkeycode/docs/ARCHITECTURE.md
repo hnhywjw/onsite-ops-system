@@ -108,6 +108,13 @@
 - SLA 口径：工单达标率只统计已闭环工单（`closedAt`/`updatedAt` 不晚于 `slaDeadline`）；未闭环超时单独计入风险，避免把处理中工单误判为达标。
 - 服务报告分析：`buildServiceReportSnapshot()` 冻结指标、结论、故障与低库存统计，签收后回放仍保持当时口径。
 - 客户日志可见性：项目级 `customerLogVisible` 开关默认关闭，开启后客户只能读取服务日志中的安全字段。
+- 告警转工单：`POST /api/monitor/alerts/:id/ticket` 在 `withDbMutationLock` 内去重，工单以 `sourceType='monitorAlert'` 关联告警并回写 `ticketId`/`ticketNo`。
+- 通知重试：外发通知按 `externalNotificationRetryDelaysMs` 仅重投失败通道，避免成功通道重复外发。
+- 资产级阈值：`resolveAssetMonitorThreshold()` 优先取资产 `monitorCpu/Memory/DiskThreshold`，空值回落系统全局阈值。
+- 报告监控口径：`summarizeReportMonitor()` 基于监控采样计算设备可用率与告警统计，写入服务报告快照。
+- 告警升级与报告推送：`escalateStaleMonitorAlerts()` 以 `escalatedAt` 幂等升级超时告警；`runServiceReportAutoPush()` 按 `lastServiceReportAutoPushDate` 每日去重发起上月签收。
+- SNMP v3：`createAssetSnmpClient()` 按 `snmpVersion` 分派，v3 走 `net-snmp` USM，密码以 `enc:` 加密且接口不回显。
+- 被动告警：`startPassiveMonitorListeners()` 监听 SNMP Trap/Syslog UDP，按源地址匹配资产后复用主动告警生命周期，事件不改变拓扑在线状态。
 
 ## 运行时数据流
 
