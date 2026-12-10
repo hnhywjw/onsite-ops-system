@@ -3345,7 +3345,7 @@
                 </div>
                 <label class="full hidden" id="inspectionIssueField"><span>异常说明</span><textarea name="issue"></textarea></label>
                 <label class="full hidden" id="inspectionSuggestionField"><span>整改建议</span><textarea name="suggestion"></textarea></label>
-                <label><span>附件上传</span><input name="attachmentFile" id="inspectionAttachmentFile" type="file" accept="image/*,.doc,.docx,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document" /><span style="font-size:11px;color:var(--sub);white-space:nowrap;">支持照片或 Word，单文件不超过 10MB</span></label>
+                <label><span>附件上传</span><input name="attachmentFile" id="inspectionAttachmentFile" type="file" accept="image/*,.doc,.docx,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document" /><span style="font-size:11px;color:var(--sub);white-space:nowrap;">支持照片或 Word，单文件不超过 100MB</span></label>
                 <label><span>下次巡检日</span><input name="nextDate" type="date" /></label>
                 <button class="primary full" type="submit">提交巡检记录</button>
               </form>
@@ -6371,7 +6371,7 @@
       const list = prefix ? state.pendingEdLogAttachments : state.pendingLogAttachments;
       container.innerHTML = (list || []).map((item, index) => `
         <div style="position:relative;width:96px;">
-          <img src="${esc(item.dataUrl)}" alt="${esc(item.name)}" style="width:96px;height:72px;object-fit:cover;border-radius:6px;border:1px solid #cbd5e1;" />
+          <img src="${esc(item.dataUrl || item.downloadUrl)}" alt="${esc(item.name)}" style="width:96px;height:72px;object-fit:cover;border-radius:6px;border:1px solid #cbd5e1;" />
           <button type="button" class="secondary" data-action="remove-log-attachment" data-prefix="${prefix}" data-index="${index}" style="position:absolute;top:-6px;right:-6px;padding:0 6px;font-size:12px;line-height:18px;border-radius:9px;background:#fee2e2;color:#b91c1c;">×</button>
           <div class="muted" style="font-size:11px;word-break:break-all;">${esc(item.watermark || item.name)}</div>
         </div>
@@ -7349,7 +7349,8 @@
       if (!attachment) return '-';
       if (typeof attachment === 'string') return esc(attachment);
       const name = esc(attachment.name || '-');
-      const href = String(attachment.dataUrl || '');
+      // 新数据落盘后仅返回下载地址；旧内联数据继续兼容 dataURL。
+      const href = String(attachment.downloadUrl || attachment.dataUrl || '');
       // 仅允许图片/文档 data URL 或站内相对地址，阻断 javascript: 等危险协议。
       const safeHref = /^data:(image|application)\//i.test(href) || href.startsWith('/') ? attrEsc(href) : '';
       if (!safeHref) return name;
@@ -7364,8 +7365,8 @@
       if (!isImage && !isWord) {
         throw new Error('附件仅支持照片或 Word 文档');
       }
-      if (file.size > 10 * 1024 * 1024) {
-        throw new Error('附件大小不能超过 10MB');
+      if (file.size > 100 * 1024 * 1024) {
+        throw new Error('附件大小不能超过 100MB');
       }
       const dataUrl = await new Promise((resolve, reject) => {
         const reader = new FileReader();
@@ -9178,7 +9179,7 @@
                <td><div class="toolbar"><button class="secondary" data-action="view-log-detail" data-id="${item.id}" type="button">${expanded ? '收起' : '详情'}</button>${logMutate ? `<button class="secondary" data-action="edit-log" data-id="${item.id}" type="button">修改</button><button class="secondary" data-action="delete-log" data-id="${item.id}" type="button" style="background:#fee2e2;color:#dc2626;border-color:#fecaca;">删除</button>` : ''}</div></td>
 
             </tr>
-            ${expanded ? `<tr><td colspan="7"><div class="card" style="margin: 8px 0;"><div class="muted" style="margin-bottom: 8px;">工单详情</div><div class="grid-form" style="grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));"><div><div class="muted">派单时间</div><div>${esc(item.date || '-')}</div></div><div><div class="muted">派单部门</div><div>${esc(item.dispatchDepartment || '-')}</div></div><div><div class="muted">派单人</div><div>${esc(item.dispatcher || '-')}</div></div><div><div class="muted">工单类型</div><div>${esc(item.ticketType || '-')}</div></div><div><div class="muted">接单人</div><div>${esc(item.assignee || '-')}</div></div><div><div class="muted">关联项目</div><div>${esc(formatProjectDisplayById(item.projectId))}</div></div><div><div class="muted">关联资产</div><div>${esc(formatAssetName(item.assetId))}</div></div><div><div class="muted">工单位置</div><div>${esc(item.relatedTarget || '-')}</div></div><div><div class="muted">处理结果</div><div>${esc(item.result || '-')}</div></div><div><div class="muted">工单用时（小时）</div><div>${esc(item.durationHours)}</div></div></div><div class="muted" style="margin: 12px 0 8px;">工单内容</div><div style="white-space:pre-wrap;">${esc(item.event || '-')}</div><div class="muted" style="margin: 12px 0 8px;">处理过程</div><div style="white-space:pre-wrap;">${esc(item.process || '暂无处理过程')}</div><div class="muted" style="margin: 12px 0 8px;">结论</div><div style="white-space:pre-wrap;">${esc(item.conclusion || '-')}</div><div class="muted" style="margin: 12px 0 8px;">备注</div><div style="white-space:pre-wrap;">${esc(item.remark || '-')}</div>${(item.attachments || []).length ? `<div class="muted" style="margin: 12px 0 8px;">现场取证（${item.attachments.length}）</div><div style="display:flex;gap:10px;flex-wrap:wrap;">${item.attachments.map(attachment => `<a href="${esc(attachment.dataUrl)}" download="${esc(attachment.name)}" title="${esc(attachment.watermark || attachment.name)}"><img src="${esc(attachment.dataUrl)}" alt="${esc(attachment.name)}" style="width:150px;height:110px;object-fit:cover;border-radius:6px;border:1px solid #cbd5e1;" /></a>`).join('')}</div>` : ''}</div></td></tr>` : ''}`;
+            ${expanded ? `<tr><td colspan="7"><div class="card" style="margin: 8px 0;"><div class="muted" style="margin-bottom: 8px;">工单详情</div><div class="grid-form" style="grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));"><div><div class="muted">派单时间</div><div>${esc(item.date || '-')}</div></div><div><div class="muted">派单部门</div><div>${esc(item.dispatchDepartment || '-')}</div></div><div><div class="muted">派单人</div><div>${esc(item.dispatcher || '-')}</div></div><div><div class="muted">工单类型</div><div>${esc(item.ticketType || '-')}</div></div><div><div class="muted">接单人</div><div>${esc(item.assignee || '-')}</div></div><div><div class="muted">关联项目</div><div>${esc(formatProjectDisplayById(item.projectId))}</div></div><div><div class="muted">关联资产</div><div>${esc(formatAssetName(item.assetId))}</div></div><div><div class="muted">工单位置</div><div>${esc(item.relatedTarget || '-')}</div></div><div><div class="muted">处理结果</div><div>${esc(item.result || '-')}</div></div><div><div class="muted">工单用时（小时）</div><div>${esc(item.durationHours)}</div></div></div><div class="muted" style="margin: 12px 0 8px;">工单内容</div><div style="white-space:pre-wrap;">${esc(item.event || '-')}</div><div class="muted" style="margin: 12px 0 8px;">处理过程</div><div style="white-space:pre-wrap;">${esc(item.process || '暂无处理过程')}</div><div class="muted" style="margin: 12px 0 8px;">结论</div><div style="white-space:pre-wrap;">${esc(item.conclusion || '-')}</div><div class="muted" style="margin: 12px 0 8px;">备注</div><div style="white-space:pre-wrap;">${esc(item.remark || '-')}</div>${(item.attachments || []).length ? `<div class="muted" style="margin: 12px 0 8px;">现场取证（${item.attachments.length}）</div><div style="display:flex;gap:10px;flex-wrap:wrap;">${item.attachments.map(attachment => `<a href="${esc(attachment.downloadUrl || attachment.dataUrl || '')}" download="${esc(attachment.name)}" title="${esc(attachment.watermark || attachment.name)}"><img src="${esc(attachment.downloadUrl || attachment.dataUrl || '')}" alt="${esc(attachment.name)}" style="width:150px;height:110px;object-fit:cover;border-radius:6px;border:1px solid #cbd5e1;" /></a>`).join('')}</div>` : ''}</div></td></tr>` : ''}`;
         }).join('') || '<tr><td colspan="7">暂无数据</td></tr>';
       document.getElementById('logPageInfo').textContent = `第 ${state.logPage} / ${totalPages} 页`;
       document.getElementById('logPrevBtn').disabled = state.logPage <= 1;

@@ -72,8 +72,12 @@
 - `GET|POST|PUT|DELETE /api/assets`
 - `POST /api/assets/import`
 - `GET|POST|PUT|DELETE /api/logs`
-  - 日志支持 `attachments` 数组（最多 6 张现场取证图），每项包含 `dataUrl`、`capturedAt`、`location{latitude,longitude,address}` 与 `watermark`。
-  - 单张图片上限 3MB，仅接受 PNG/JPEG/WebP dataURL；累计配额由 `LOG_ATTACHMENT_QUOTA_PER_USER_BYTES`（默认 100MB）与 `LOG_ATTACHMENT_QUOTA_PER_PROJECT_BYTES`（默认 1GB）控制，超限返回 413。
+  - 日志支持 `attachments` 数组（最多 6 张现场取证图），写入时每项仍需 `dataUrl`、`capturedAt`、`location{latitude,longitude,address}` 与 `watermark`；后端落盘后返回 `downloadUrl` 引用。
+  - 单张图片上限 100MB，仅接受 PNG/JPEG/WebP dataURL；累计配额由 `LOG_ATTACHMENT_QUOTA_PER_USER_BYTES`（默认 100MB）与 `LOG_ATTACHMENT_QUOTA_PER_PROJECT_BYTES`（默认 1GB）控制，超限返回 413。
+  - 附件下载：`GET /api/logs/:id/attachments/:attachmentId`，客户账号不可访问，内部成员按项目权限校验。
+- 巡检执行 `GET|POST|PUT|DELETE /api/inspection-executions`
+  - 写入时 `attachment{name,mimeType,dataUrl}` 与原逻辑一致，后端落盘后返回 `attachment.downloadUrl`，单文件上限 100MB。
+  - 附件下载：`GET /api/inspection-executions/:id/attachment`，客户账号不可访问。
 - `GET|POST|PUT|DELETE /api/kb`
   - `GET /api/kb` 列表对客户账号只返回标题、分类、标签、项目与创建信息，正文、问题描述、解决方案不下发。
   - `GET /api/kb/:id` 详情对项目内所有角色（含客户）返回完整内容；这是产品既定取舍，客户可通过详情查阅知识条目。

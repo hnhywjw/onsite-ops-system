@@ -67,7 +67,7 @@ BASE_URL="http://127.0.0.1:3000" npm run e2e
 - 新增告警指标时同步更新 `monitorTrendRanges` 与前端趋势图字段，保持桶粒度一致。
 - 通知外发统一使用 `queueExternalNotification()`，新增事件先登记 `notificationEventOptions` 与 `notificationEventGroups`。
 - 通道密钥只以 `enc:` 密文保存；接口响应通过 `hasWebhookSecret`/`hasSmtpPassword` 暴露状态，禁止回显明文。
-- 日志附件必须经 `validateLogAttachments()` 校验配额与类型；前端先用 `buildLogAttachment()` 压缩并烧录水印。
+- 日志附件必须经 `validateLogAttachments()` 校验配额与类型；前端先用 `buildLogAttachment()` 压缩并烧录水印，后端统一用 `persistInlineAttachment()` 落盘。
 - 修改 `public/sw.js` 时递增 `CACHE_NAME` 版本号，否则旧壳缓存不会失效。
 - 离线草稿键格式为 `onsiteOpsDraft:${type}:${userId}`，草稿只恢复不自动提交。
 

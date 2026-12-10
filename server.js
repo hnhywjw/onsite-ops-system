@@ -31,6 +31,8 @@ const httpsKeyPath = path.join(httpsCertDir, 'login-key.pem');
 const pptxTemplatePath = path.join(root, 'pptx-template.json');
 const uploadsDir = path.join(dataDir, 'uploads');
 const documentsUploadDir = path.join(uploadsDir, 'documents');
+const inspectionUploadDir = path.join(uploadsDir, 'inspection-attachments');
+const logUploadDir = path.join(uploadsDir, 'log-attachments');
 const sessionMaxAgeSeconds = parseInt(process.env.SESSION_MAX_AGE_SECONDS, 10) || 7 * 24 * 60 * 60;
 const defaultWebIdleLogoutMinutes = parseInt(process.env.WEB_IDLE_LOGOUT_MINUTES, 10) || 30;
 const defaultHttpsPort = Number(process.env.HTTPS_PORT || 3443);
@@ -158,25 +160,31 @@ function changedCollectionKeys(previous, next) {
 }
 const importCollectionLimit = parseInt(process.env.IMPORT_COLLECTION_LIMIT, 10) || 50000;
 const importUserLimit = parseInt(process.env.IMPORT_USER_LIMIT, 10) || 10000;
-const importBodyLimitBytes = parseInt(process.env.IMPORT_BODY_LIMIT_BYTES, 10) || 50 * 1024 * 1024;
-// 附件上传在内存中解析 multipart，故通过上限约束单请求内存占用（默认 10MB，可用环境变量调整）。
-const documentAttachmentLimitBytes = parseInt(process.env.DOCUMENT_ATTACHMENT_LIMIT_BYTES, 10) || 10 * 1024 * 1024;
+// 导入快照内联携带附件 base64，100MB 单文件会膨胀到约 133MB，默认上限需留出多附件余量。
+const importBodyLimitBytes = parseInt(process.env.IMPORT_BODY_LIMIT_BYTES, 10) || 512 * 1024 * 1024;
+// 所有业务附件统一单文件上限 100MB；multipart/JSON 请求体需为 base64 与表单字段预留余量。
+const attachmentSingleFileLimitBytes = 100 * 1024 * 1024;
+const attachmentSingleFileLimitMb = Math.round(attachmentSingleFileLimitBytes / (1024 * 1024));
+// base64 会膨胀约 4/3，100MB 原文件对应的 JSON 请求体上限需单独放大。
+const attachmentBase64RequestLimitBytes = Math.ceil(attachmentSingleFileLimitBytes * 4 / 3) + 8 * 1024 * 1024;
+const documentAttachmentLimitBytes = parseInt(process.env.DOCUMENT_ATTACHMENT_LIMIT_BYTES, 10) || attachmentSingleFileLimitBytes;
 const documentAttachmentLimitMb = Math.round(documentAttachmentLimitBytes / (1024 * 1024));
+// multipart 请求体包含表单字段与边界，需在单文件上限之上预留余量。
+const documentAttachmentRequestLimitBytes = documentAttachmentLimitBytes + 8 * 1024 * 1024;
 // 附件配额按「个人 + 项目」双维度累计，避免单个账号或单个项目占满磁盘。
 const documentQuotaPerUserBytes = parseInt(process.env.DOCUMENT_QUOTA_PER_USER_BYTES, 10) || 200 * 1024 * 1024;
 const documentQuotaPerProjectBytes = parseInt(process.env.DOCUMENT_QUOTA_PER_PROJECT_BYTES, 10) || 2 * 1024 * 1024 * 1024;
-// 巡检附件以 base64 内联在数据库中，同样需要限制个人与项目累计体积。
+// 巡检、日志附件改为磁盘存储，配额仍按个人与项目累计原始文件体积。
 const inspectionAttachmentQuotaPerUserBytes = parseInt(process.env.INSPECTION_ATTACHMENT_QUOTA_PER_USER_BYTES, 10) || 100 * 1024 * 1024;
 const inspectionAttachmentQuotaPerProjectBytes = parseInt(process.env.INSPECTION_ATTACHMENT_QUOTA_PER_PROJECT_BYTES, 10) || 1024 * 1024 * 1024;
-// 巡检执行附件以 base64 dataURL 内联在 JSON 中，体积约为原文件的 4/3，请求体上限需留足余量。
-const inspectionAttachmentBodyLimitBytes = 20 * 1024 * 1024;
-// 运维日志现场取证附件同样内联存储，客户端已压缩，限制单请求与累计配额避免撑大数据库。
+const inspectionAttachmentBodyLimitBytes = attachmentBase64RequestLimitBytes;
+// 运维日志现场取证附件同样落盘，单请求上限需覆盖 base64 膨胀。
 const logAttachmentQuotaPerUserBytes = parseInt(process.env.LOG_ATTACHMENT_QUOTA_PER_USER_BYTES, 10) || 100 * 1024 * 1024;
 const logAttachmentQuotaPerProjectBytes = parseInt(process.env.LOG_ATTACHMENT_QUOTA_PER_PROJECT_BYTES, 10) || 1024 * 1024 * 1024;
-const logAttachmentBodyLimitBytes = 20 * 1024 * 1024;
-// 单条日志最多 6 张现场取证图，单张压缩后不超过 3MB，避免异常客户端写入超大 base64。
+const logAttachmentBodyLimitBytes = attachmentBase64RequestLimitBytes;
+// 单条日志最多 6 张现场取证图，单张原始文件上限 100MB。
 const logAttachmentMaxCount = 6;
-const logAttachmentMaxBytes = 3 * 1024 * 1024;
+const logAttachmentMaxBytes = attachmentSingleFileLimitBytes;
 const allowFileDbFallback = process.env.ALLOW_FILE_DB_FALLBACK === 'true';
 const loginRateLimitWindowMs = parseInt(process.env.LOGIN_RATE_LIMIT_WINDOW_MS, 10) || 10 * 60 * 1000;
 const loginRateLimitLockMs = parseInt(process.env.LOGIN_RATE_LIMIT_LOCK_MS, 10) || 15 * 60 * 1000;
@@ -308,6 +316,8 @@ fs.mkdirSync(notificationArchiveDir, { recursive: true });
 fs.mkdirSync(monitorHistoryDir, { recursive: true });
 fs.mkdirSync(httpsCertDir, { recursive: true });
 fs.mkdirSync(documentsUploadDir, { recursive: true });
+fs.mkdirSync(inspectionUploadDir, { recursive: true });
+fs.mkdirSync(logUploadDir, { recursive: true });
 
 // 升级目录必须由应用自己创建：全新部署只挂了 data 目录，缺少 upgrades 会让页面升级入口直接不可用。
 const upgradesDirPath = path.join(dataDir, 'upgrades');
@@ -2510,7 +2520,26 @@ function sanitizeInspectionPlanForViewer(plan, viewer) {
 
 function sanitizeInspectionExecutionForViewer(item, viewer) {
   if (!item) return item;
-  if (!viewer || viewer.role !== 'customer') return item;
+  if (!viewer || viewer.role !== 'customer') {
+    // 对外只返回附件引用与下载地址，隐藏磁盘路径，避免泄露服务器目录结构。
+    const attachment = item.attachment;
+    const downloadUrl = attachment && typeof attachment === 'object' && (attachment.storagePath || attachment.dataUrl)
+      ? `/api/inspection-executions/${encodeURIComponent(item.id)}/attachment`
+      : '';
+    return {
+      ...item,
+      attachment: attachment && typeof attachment === 'object'
+        ? {
+            id: attachment.id || '',
+            name: attachment.name || '',
+            mimeType: attachment.mimeType || '',
+            size: attachment.size || 0,
+            dataUrl: attachment.dataUrl || '',
+            downloadUrl
+          }
+        : attachment
+    };
+  }
   return {
     id: item.id,
     planId: item.planId,
@@ -2519,6 +2548,31 @@ function sanitizeInspectionExecutionForViewer(item, viewer) {
     result: item.result,
     nextDate: item.nextDate,
     createdAt: item.createdAt
+  };
+}
+
+// 日志对外只暴露附件元数据与下载地址，磁盘路径与内联 base64 均不下发。
+function presentLogForApi(log) {
+  if (!log || typeof log !== 'object' || !Array.isArray(log.attachments)) return log;
+  const base = `/api/logs/${encodeURIComponent(log.id)}/attachments`;
+  return {
+    ...log,
+    attachments: log.attachments.map(attachment => {
+      const downloadUrl = attachment.storagePath || attachment.dataUrl
+        ? `${base}/${encodeURIComponent(attachment.id)}`
+        : '';
+      return {
+        id: attachment.id || '',
+        name: attachment.name || '',
+        mimeType: attachment.mimeType || '',
+        size: attachment.size || 0,
+        capturedAt: attachment.capturedAt || '',
+        location: attachment.location || null,
+        watermark: attachment.watermark || '',
+        dataUrl: attachment.dataUrl || '',
+        downloadUrl
+      };
+    })
   };
 }
 
@@ -3930,6 +3984,23 @@ function isDocumentAttachmentPathSafe(filePath) {
   return isPathInsideDirectory(documentsUploadDir, filePath);
 }
 
+function isInspectionAttachmentPathSafe(filePath) {
+  if (!filePath) return false;
+  return isPathInsideDirectory(inspectionUploadDir, filePath);
+}
+
+function isLogAttachmentPathSafe(filePath) {
+  if (!filePath) return false;
+  return isPathInsideDirectory(logUploadDir, filePath);
+}
+
+// 附件在数据库中只保留磁盘路径；读取归一化时校验路径归属，避免被篡改后读取任意文件。
+function normalizeStoredAttachmentPath(filePath, isSafe) {
+  const raw = String(filePath || '').trim();
+  if (!raw) return '';
+  return isSafe(raw) ? path.resolve(raw) : '';
+}
+
 function normalizeDocumentAttachmentPath(filePath) {
   const raw = String(filePath || '').trim();
   if (!raw) return '';
@@ -4749,10 +4820,13 @@ function normalizeInspectionAttachment(attachment) {
   if (typeof attachment === 'string') return attachment;
   if (typeof attachment !== 'object') return '';
   return {
+    id: String(attachment.id || '').slice(0, 80),
     name: attachment.name || '',
     mimeType: attachment.mimeType || '',
     size: Number(attachment.size || 0),
-    dataUrl: attachment.dataUrl || ''
+    // 新数据只保留磁盘引用；旧内联数据的 dataUrl 原样保留，读取时再按需兼容。
+    storagePath: normalizeStoredAttachmentPath(attachment.storagePath, isInspectionAttachmentPathSafe),
+    dataUrl: String(attachment.dataUrl || '')
   };
 }
 
@@ -4760,7 +4834,9 @@ function normalizeInspectionAttachment(attachment) {
 function normalizeLogAttachment(attachment) {
   if (!attachment || typeof attachment !== 'object') return null;
   const dataUrl = String(attachment.dataUrl || '');
-  if (!/^data:image\/(png|jpeg|jpg|webp);base64,/i.test(dataUrl)) return null;
+  const storagePath = normalizeStoredAttachmentPath(attachment.storagePath, isLogAttachmentPathSafe);
+  // 新数据落盘后不再携带 dataUrl；旧内联数据仍要求是受支持的图片 dataURL。
+  if (!storagePath && !/^data:image\/(png|jpeg|jpg|webp);base64,/i.test(dataUrl)) return null;
   const name = String(attachment.name || '').trim().slice(0, 200) || '现场取证图片';
   const location = attachment.location && typeof attachment.location === 'object'
     ? {
@@ -4774,6 +4850,7 @@ function normalizeLogAttachment(attachment) {
     name,
     mimeType: String(attachment.mimeType || 'image/jpeg').slice(0, 100),
     size: Math.max(Number(attachment.size) || 0, dataUrlByteLength(dataUrl)),
+    storagePath,
     dataUrl,
     capturedAt: String(attachment.capturedAt || '').trim().slice(0, 40),
     location,
@@ -4791,13 +4868,23 @@ function logAttachmentBytes(attachment) {
   return Math.max(Number(attachment.size) || 0, dataUrlByteLength(attachment.dataUrl));
 }
 
-function validateLogAttachments(input) {
+function validateLogAttachments(input, existingAttachments = []) {
   if (input === undefined) return { attachments: [] };
   if (!Array.isArray(input)) return { error: '现场取证附件格式无效' };
   if (input.length > logAttachmentMaxCount) return { error: `现场取证图片最多 ${logAttachmentMaxCount} 张` };
+  const existingById = new Map((existingAttachments || [])
+    .filter(item => item && item.id)
+    .map(item => [item.id, item]));
   const attachments = [];
   for (const item of input) {
-    const attachment = normalizeLogAttachment(item);
+    // 前端编辑已落盘附件时回传的是引用字段而非 dataUrl，按 ID 复用原磁盘文件。
+    const existing = item && item.id ? existingById.get(item.id) : null;
+    if (existing && !item.dataUrl) {
+      attachments.push(existing);
+      continue;
+    }
+    // 新增附件必须携带本次上传的 dataUrl，忽略客户端伪造的 storagePath。
+    const attachment = normalizeLogAttachment({ ...(item || {}), storagePath: '' });
     if (!attachment) return { error: '现场取证图片仅支持 PNG/JPEG/WebP 格式' };
     if (logAttachmentBytes(attachment) > logAttachmentMaxBytes) {
       return { error: `单张现场取证图片不能超过 ${Math.round(logAttachmentMaxBytes / (1024 * 1024))}MB` };
@@ -4888,7 +4975,9 @@ async function serializeDbSnapshot(db) {
     ...normalized,
     sessions: [],
     runtimeState: { loginRateLimits: [] },
-    documentAttachments: await collectDocumentAttachments(normalized.documents || [])
+    documentAttachments: await collectDocumentAttachments(normalized.documents || []),
+    inspectionAttachments: await collectInspectionAttachments(normalized.inspectionExecutions || []),
+    logAttachments: await collectLogAttachments(normalized.logs || [])
   };
 }
 
@@ -5196,6 +5285,179 @@ async function restoreDocumentAttachments(db, attachments) {
     target.attachmentName = attachmentName;
     target.attachmentPath = attachmentPath;
     target.attachmentSize = content.length;
+  }
+}
+
+function decodeAttachmentDataUrl(dataUrl) {
+  const match = /^data:([^;,]*)(;base64)?,(.*)$/is.exec(String(dataUrl || ''));
+  if (!match || !match[2]) return null;
+  try {
+    return { buffer: Buffer.from(match[3], 'base64'), mimeType: String(match[1] || '') };
+  } catch (_) {
+    return null;
+  }
+}
+
+// 将内联 base64 附件落盘，返回只含磁盘引用的新对象；已落盘附件原样返回。
+async function persistInlineAttachment(attachment, { baseDir, ownerId, fileNamePrefix }) {
+  if (!attachment || typeof attachment !== 'object') return attachment;
+  // 已落盘且无新上传内容时直接复用；携带 dataUrl 时始终重新落盘，忽略客户端伪造的 storagePath。
+  if (!attachment.dataUrl) return attachment;
+  const decoded = decodeAttachmentDataUrl(attachment.dataUrl);
+  if (!decoded) throw Object.assign(new Error('附件数据格式无效'), { status: 400 });
+  if (decoded.buffer.length > attachmentSingleFileLimitBytes) {
+    throw Object.assign(new Error(`附件不能超过 ${attachmentSingleFileLimitMb}MB`), { status: 413 });
+  }
+  const dir = path.join(baseDir, String(ownerId));
+  await fs.promises.mkdir(dir, { recursive: true });
+  const safeName = sanitizeUploadFilename(attachment.name || fileNamePrefix || 'attachment');
+  const filePath = resolveSafeChildPath(dir, `${fileNamePrefix || id('attachment')}-${safeName}`);
+  await fs.promises.writeFile(filePath, decoded.buffer);
+  return {
+    ...attachment,
+    id: attachment.id || fileNamePrefix || '',
+    mimeType: attachment.mimeType || decoded.mimeType || '',
+    size: decoded.buffer.length,
+    storagePath: filePath,
+    dataUrl: ''
+  };
+}
+
+// 清理某条记录目录下不再被引用的附件文件，并移除空目录。
+function pruneAttachmentOwnerDir(baseDir, ownerId, keepPaths) {
+  const dir = path.join(baseDir, String(ownerId));
+  if (!isPathInsideDirectory(baseDir, dir)) return;
+  const keep = new Set((keepPaths || []).filter(Boolean).map(item => path.resolve(item)));
+  let names = [];
+  try { names = fs.readdirSync(dir); } catch (_) { return; }
+  for (const name of names) {
+    const candidate = path.join(dir, name);
+    if (keep.has(path.resolve(candidate))) continue;
+    try { fs.rmSync(candidate, { recursive: true, force: true }); } catch (_) {}
+  }
+  try {
+    if (!fs.readdirSync(dir).length) fs.rmdirSync(dir);
+  } catch (_) {}
+}
+
+function removeAttachmentOwnerDir(baseDir, ownerId) {
+  const dir = path.join(baseDir, String(ownerId));
+  if (!isPathInsideDirectory(baseDir, dir)) return;
+  try { fs.rmSync(dir, { recursive: true, force: true }); } catch (_) {}
+}
+
+async function readStoredAttachmentDataBase64(attachment, isSafe) {
+  if (!attachment || typeof attachment !== 'object') return '';
+  if (attachment.storagePath && isSafe(attachment.storagePath)) {
+    try {
+      return (await fs.promises.readFile(attachment.storagePath)).toString('base64');
+    } catch (_) {
+      return '';
+    }
+  }
+  const decoded = decodeAttachmentDataUrl(attachment.dataUrl);
+  return decoded ? decoded.buffer.toString('base64') : '';
+}
+
+async function collectInspectionAttachments(executions) {
+  const collected = [];
+  for (const execution of executions || []) {
+    const attachment = execution.attachment;
+    if (!attachment || typeof attachment !== 'object') continue;
+    const dataBase64 = await readStoredAttachmentDataBase64(attachment, isInspectionAttachmentPathSafe);
+    if (!dataBase64) continue;
+    collected.push({
+      executionId: execution.id,
+      attachmentId: attachment.id || '',
+      attachmentName: attachment.name || '',
+      mimeType: attachment.mimeType || '',
+      dataBase64
+    });
+  }
+  return collected;
+}
+
+async function collectLogAttachments(logs) {
+  const collected = [];
+  for (const log of logs || []) {
+    for (const attachment of log.attachments || []) {
+      const dataBase64 = await readStoredAttachmentDataBase64(attachment, isLogAttachmentPathSafe);
+      if (!dataBase64) continue;
+      collected.push({
+        logId: log.id,
+        attachmentId: attachment.id || '',
+        attachmentName: attachment.name || '',
+        mimeType: attachment.mimeType || '',
+        capturedAt: attachment.capturedAt || '',
+        location: attachment.location || null,
+        watermark: attachment.watermark || '',
+        dataBase64
+      });
+    }
+  }
+  return collected;
+}
+
+async function restoreInspectionAttachments(db, attachments) {
+  if (!Array.isArray(attachments) || !attachments.length) return;
+  for (const item of attachments) {
+    const execution = (db.inspectionExecutions || []).find(entry => entry.id === item.executionId);
+    if (!execution || !item.dataBase64) continue;
+    const attachment = await persistInlineAttachment({
+      id: item.attachmentId || id('inspectionAttachment'),
+      name: item.attachmentName || 'attachment',
+      mimeType: item.mimeType || '',
+      dataUrl: `data:${item.mimeType || 'application/octet-stream'};base64,${item.dataBase64}`
+    }, { baseDir: inspectionUploadDir, ownerId: execution.id, fileNamePrefix: item.attachmentId || id('inspectionAttachment') });
+    execution.attachment = attachment;
+  }
+}
+
+async function restoreLogAttachments(db, attachments) {
+  if (!Array.isArray(attachments) || !attachments.length) return;
+  const byLog = new Map();
+  for (const item of attachments) {
+    if (!item || !item.logId || !item.dataBase64) continue;
+    if (!byLog.has(item.logId)) byLog.set(item.logId, []);
+    byLog.get(item.logId).push(item);
+  }
+  for (const [logId, items] of byLog) {
+    const log = (db.logs || []).find(entry => entry.id === logId);
+    if (!log) continue;
+    const nextAttachments = [];
+    for (const item of items) {
+      const attachment = await persistInlineAttachment({
+        id: item.attachmentId || id('logAttachment'),
+        name: item.attachmentName || 'attachment',
+        mimeType: item.mimeType || 'image/jpeg',
+        capturedAt: item.capturedAt || '',
+        location: item.location || null,
+        watermark: item.watermark || '',
+        dataUrl: `data:${item.mimeType || 'image/jpeg'};base64,${item.dataBase64}`
+      }, { baseDir: logUploadDir, ownerId: log.id, fileNamePrefix: item.attachmentId || id('logAttachment') });
+      nextAttachments.push(attachment);
+    }
+    log.attachments = nextAttachments;
+  }
+}
+
+function pruneInspectionAttachmentDirs(db) {
+  const keep = new Set((db.inspectionExecutions || []).map(item => item.id));
+  let names = [];
+  try { names = fs.readdirSync(inspectionUploadDir); } catch (_) { return; }
+  for (const name of names) {
+    if (keep.has(name)) continue;
+    try { fs.rmSync(path.join(inspectionUploadDir, name), { recursive: true, force: true }); } catch (_) {}
+  }
+}
+
+function pruneLogAttachmentDirs(db) {
+  const keep = new Set((db.logs || []).map(item => item.id));
+  let names = [];
+  try { names = fs.readdirSync(logUploadDir); } catch (_) { return; }
+  for (const name of names) {
+    if (keep.has(name)) continue;
+    try { fs.rmSync(path.join(logUploadDir, name), { recursive: true, force: true }); } catch (_) {}
   }
 }
 
@@ -9012,7 +9274,10 @@ function validateLogPayload(db, user, body, existingLog = null) {
     .filter(item => item.userId === (existingLog?.userId || user.id) && getLogDayKey(item.date) === dayKey && item.id !== existingLog?.id)
     .reduce((sum, item) => sum + Number(item.durationHours || 0), 0) + durationHours;
   if (totalHours > LOG_DAILY_DURATION_LIMIT_HOURS) return { error: `当日累计工时不能超过 ${LOG_DAILY_DURATION_LIMIT_HOURS} 小时` };
-  const attachmentValidation = validateLogAttachments(body.attachments !== undefined ? body.attachments : existingLog?.attachments);
+  const attachmentValidation = validateLogAttachments(
+    body.attachments !== undefined ? body.attachments : existingLog?.attachments,
+    existingLog?.attachments || []
+  );
   if (attachmentValidation.error) return { error: attachmentValidation.error };
   return {
     payload: {
@@ -12973,6 +13238,8 @@ const requestHandler = async (req, res) => {
         for (const docId of projectDocumentIds) {
           try { fs.rmSync(path.join(documentsUploadDir, docId), { recursive: true, force: true }); } catch (_) {}
         }
+        pruneInspectionAttachmentDirs(db);
+        pruneLogAttachmentDirs(db);
         return json(res, 200, { ok: true, forced: true, removed: removedCounts });
       }
       const relationNames = projectRelationCollections.filter(key => (db[key] || []).some(item => item.projectId === projectId));
@@ -14140,6 +14407,9 @@ const requestHandler = async (req, res) => {
             const removed = cascadeDeleteAsset(lockDb, assetId);
             appendAuditLog(lockDb, user, 'delete', 'asset', assetId, `强制删除资产 ${target.name}，级联移除 变更${removed.changeRecords}/审批${removed.approvals}/故障${removed.incidents}/备件${removed.spareParts}/流水${removed.sparePartMovements}/巡检计划${removed.inspectionPlans}/巡检执行${removed.inspectionExecutions}/巡检对象${removed.targets}/日志${removed.logs}/关联${removed.relations}`, target.projectId);
             await writeDb(lockDb);
+            // 级联删除后按数据库剩余记录清理孤儿附件目录。
+            pruneInspectionAttachmentDirs(lockDb);
+            pruneLogAttachmentDirs(lockDb);
             return { status: 200, body: { ok: true, removed } };
           }
           return { status: 409, message: '该资产存在关联数据: ' + warnings.join('; ') + '。请先删除关联数据后再删除资产。' };
@@ -14692,7 +14962,7 @@ const requestHandler = async (req, res) => {
       if (query.projectId) list = list.filter(item => item.projectId === query.projectId);
       if (query.userId) list = list.filter(item => item.userId === query.userId);
       const sorted = parseSortQuery(query, list, 'createdAt');
-      return json(res, 200, paginateResult(sorted, query, user));
+      return json(res, 200, paginateResult(sorted.map(presentLogForApi), query, user));
     }
 
     if (req.method === 'GET' && pathname === '/api/logs/dictionaries') {
@@ -14747,10 +15017,30 @@ const requestHandler = async (req, res) => {
           ...validation.payload,
           createdAt: now()
         };
+        // 现场取证图落盘，数据库只保存引用，避免 base64 撑爆单行数据。
+        const persisted = [];
+        try {
+          for (const attachment of item.attachments || []) {
+            persisted.push(await persistInlineAttachment(attachment, {
+              baseDir: logUploadDir,
+              ownerId: item.id,
+              fileNamePrefix: attachment.id || id('logAttachment')
+            }));
+          }
+        } catch (error) {
+          removeAttachmentOwnerDir(logUploadDir, item.id);
+          throw error;
+        }
+        item.attachments = persisted;
         lockDb.logs.push(item);
         appendAuditLog(lockDb, user, 'create', 'log', item.id, `创建日志 ${item.event}`, item.projectId);
-        await writeDb(lockDb);
-        return { status: 201, body: { ...item, warnings } };
+        try {
+          await writeDb(lockDb);
+        } catch (error) {
+          removeAttachmentOwnerDir(logUploadDir, item.id);
+          throw error;
+        }
+        return { status: 201, body: { ...presentLogForApi(item), warnings } };
       });
       if (outcome.status !== 201) return json(res, outcome.status, { message: outcome.message });
       return json(res, 201, outcome.body);
@@ -14785,10 +15075,32 @@ const requestHandler = async (req, res) => {
         if (attachmentQuotaError) return { status: 413, message: attachmentQuotaError };
         const warnings = buildLogQualityWarnings(lockDb, target.userId || user.id, validation.payload, target);
         if (body.title !== undefined) target.title = String(body.title || '').trim() || target.title;
+        const previousAttachments = target.attachments || [];
+        const persisted = [];
+        try {
+          for (const attachment of validation.payload.attachments || []) {
+            persisted.push(await persistInlineAttachment(attachment, {
+              baseDir: logUploadDir,
+              ownerId: logId,
+              fileNamePrefix: attachment.id || id('logAttachment')
+            }));
+          }
+        } catch (error) {
+          pruneAttachmentOwnerDir(logUploadDir, logId, previousAttachments.map(item => item.storagePath));
+          throw error;
+        }
         Object.assign(target, validation.payload);
+        target.attachments = persisted;
         appendAuditLog(lockDb, user, 'update', 'log', logId, `编辑日志 ${target.event || target.title || logId}`, target.projectId);
-        await writeDb(lockDb);
-        return { status: 200, body: { ...target, warnings } };
+        try {
+          await writeDb(lockDb);
+        } catch (error) {
+          pruneAttachmentOwnerDir(logUploadDir, logId, previousAttachments.map(item => item.storagePath));
+          throw error;
+        }
+        // 写库成功后删除被移除的旧附件文件与空目录。
+        pruneAttachmentOwnerDir(logUploadDir, logId, persisted.map(item => item.storagePath));
+        return { status: 200, body: { ...presentLogForApi(target), warnings } };
       });
       if (outcome.status !== 200) return json(res, outcome.status, { message: outcome.message });
       return json(res, 200, outcome.body);
@@ -14805,7 +15117,45 @@ const requestHandler = async (req, res) => {
       db.logs.splice(index, 1);
       appendAuditLog(db, user, 'delete', 'log', logId, `删除日志 ${target.event}`, target.projectId);
       await writeDb(db);
+      // 落库成功后再清理磁盘附件，避免写库失败导致记录仍在但文件已丢失。
+      removeAttachmentOwnerDir(logUploadDir, logId);
       return json(res, 200, { ok: true });
+    }
+
+    if (req.method === 'GET' && /^\/api\/logs\/[^/]+\/attachments\/[^/]+$/.test(pathname)) {
+      const user = requireAuth(req, res, db);
+      if (!user) return;
+      const parts = pathname.split('/');
+      const logId = parts[3];
+      const attachmentId = decodeURIComponent(parts[5]);
+      const target = (db.logs || []).find(item => item.id === logId);
+      if (!target) return json(res, 404, { message: '日志不存在' });
+      // 现场取证附件对客户不可见，内部成员按项目权限访问。
+      if (user.role === 'customer') return json(res, 403, { message: '无权访问该附件' });
+      if (!canViewProject(user, target.projectId)) return json(res, 403, { message: '无权访问该附件' });
+      const attachment = (target.attachments || []).find(item => item.id === attachmentId);
+      if (!attachment) return json(res, 404, { message: '附件不存在' });
+      const filename = attachment.name || 'attachment';
+      const inline = decodeAttachmentDataUrl(attachment.dataUrl);
+      if (attachment.storagePath && isLogAttachmentPathSafe(attachment.storagePath) && fs.existsSync(attachment.storagePath)) {
+        res.writeHead(200, buildSecurityHeaders({
+          'Content-Type': attachment.mimeType || 'application/octet-stream',
+          'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`,
+          'Content-Length': fs.statSync(attachment.storagePath).size
+        }));
+        const stream = fs.createReadStream(attachment.storagePath);
+        stream.on('error', () => { if (!res.writableEnded) res.end(); });
+        return stream.pipe(res);
+      }
+      if (inline) {
+        res.writeHead(200, buildSecurityHeaders({
+          'Content-Type': attachment.mimeType || inline.mimeType || 'application/octet-stream',
+          'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`,
+          'Content-Length': inline.buffer.length
+        }));
+        return res.end(inline.buffer);
+      }
+      return json(res, 404, { message: '附件文件不存在' });
     }
 
     if (req.method === 'GET' && pathname === '/api/kb') {
@@ -15048,7 +15398,7 @@ const requestHandler = async (req, res) => {
       }
       const boundary = parseMultipartBoundary(contentType);
       if (!boundary) return json(res, 400, { message: '无效的上传格式' });
-      const rawBody = await readMultipartBody(req, documentAttachmentLimitBytes, `附件不能超过 ${documentAttachmentLimitMb}MB`).catch(err => {
+      const rawBody = await readMultipartBody(req, documentAttachmentRequestLimitBytes, `附件不能超过 ${documentAttachmentLimitMb}MB`).catch(err => {
         if (err.status) return json(res, err.status, { message: err.message });
         throw err;
       });
@@ -15147,7 +15497,7 @@ const requestHandler = async (req, res) => {
       if (isMultipart) {
         const boundary = parseMultipartBoundary(contentType);
         if (!boundary) return json(res, 400, { message: '无效的上传格式' });
-        const rawBody = await readMultipartBody(req, documentAttachmentLimitBytes, `附件不能超过 ${documentAttachmentLimitMb}MB`).catch(err => {
+        const rawBody = await readMultipartBody(req, documentAttachmentRequestLimitBytes, `附件不能超过 ${documentAttachmentLimitMb}MB`).catch(err => {
           if (err.status) return json(res, err.status, { message: err.message });
           throw err;
         });
@@ -15541,6 +15891,7 @@ const requestHandler = async (req, res) => {
       removeNotificationsBySource(db, 'inspectionPlan', planId);
       appendAuditLog(db, user, 'delete', 'inspectionPlan', planId, `删除巡检计划 ${target.title}，同时移除 ${removedExecutionCount} 条执行记录`, target.projectId);
       await writeDb(db);
+      pruneInspectionAttachmentDirs(db);
       return json(res, 200, { ok: true });
     }
 
@@ -15552,6 +15903,40 @@ const requestHandler = async (req, res) => {
         .map(item => sanitizeInspectionExecutionForViewer(item, user));
       const sorted = parseSortQuery(query, list, 'createdAt');
       return json(res, 200, paginateResult(sorted, query, user));
+    }
+
+    if (req.method === 'GET' && /^\/api\/inspection-executions\/[^/]+\/attachment$/.test(pathname)) {
+      const user = requireAuth(req, res, db);
+      if (!user) return;
+      const executionId = pathname.split('/')[3];
+      const target = (db.inspectionExecutions || []).find(item => item.id === executionId);
+      if (!target) return json(res, 404, { message: '巡检执行记录不存在' });
+      // 客户视图不展示巡检附件，下载接口同样拒绝，避免绕过列表脱敏。
+      if (user.role === 'customer') return json(res, 403, { message: '无权访问该附件' });
+      if (!canViewProject(user, target.projectId)) return json(res, 403, { message: '无权访问该附件' });
+      const attachment = target.attachment;
+      if (!attachment || typeof attachment !== 'object') return json(res, 404, { message: '附件不存在' });
+      const filename = attachment.name || 'attachment';
+      const inline = decodeAttachmentDataUrl(attachment.dataUrl);
+      if (attachment.storagePath && isInspectionAttachmentPathSafe(attachment.storagePath) && fs.existsSync(attachment.storagePath)) {
+        res.writeHead(200, buildSecurityHeaders({
+          'Content-Type': attachment.mimeType || 'application/octet-stream',
+          'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`,
+          'Content-Length': fs.statSync(attachment.storagePath).size
+        }));
+        const stream = fs.createReadStream(attachment.storagePath);
+        stream.on('error', () => { if (!res.writableEnded) res.end(); });
+        return stream.pipe(res);
+      }
+      if (inline) {
+        res.writeHead(200, buildSecurityHeaders({
+          'Content-Type': attachment.mimeType || inline.mimeType || 'application/octet-stream',
+          'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`,
+          'Content-Length': inline.buffer.length
+        }));
+        return res.end(inline.buffer);
+      }
+      return json(res, 404, { message: '附件文件不存在' });
     }
 
     if (req.method === 'POST' && pathname === '/api/inspection-executions') {
@@ -15571,7 +15956,9 @@ const requestHandler = async (req, res) => {
       if (!nextDate || nextDate < executedDateKey) {
         nextDate = computeNextInspectionDateKey(plan.cycle, executedDateKey) || nextDate;
       }
-      const attachment = normalizeInspectionAttachment(body.attachment);
+      let attachment = normalizeInspectionAttachment(body.attachment);
+      // 新建执行记录只接受本次上传的 base64，忽略客户端伪造的磁盘引用。
+      if (attachment && typeof attachment === 'object' && !attachment.dataUrl) attachment = '';
       const checklistItems = normalizeInspectionChecklistItems(body.checklistItems);
       const hasAbnormalItem = checklistItems.some(item => item.result === '异常');
       // 逐项结果优先于手工选择：只要存在异常项，整单必须记为异常，避免误判为正常后漏掉整改。
@@ -15611,11 +15998,18 @@ const requestHandler = async (req, res) => {
           recheckAt: '',
           recheckBy: '',
           recheckResult: '',
-          attachment,
+          attachment: '',
           nextDate,
           createdBy: user.id,
           createdAt: now()
         };
+        if (attachment) {
+          created.attachment = await persistInlineAttachment(attachment, {
+            baseDir: inspectionUploadDir,
+            ownerId: created.id,
+            fileNamePrefix: attachment.id || id('inspectionAttachment')
+          });
+        }
         lockDb.inspectionExecutions = lockDb.inspectionExecutions || [];
         lockDb.inspectionExecutions.push(created);
         if (created.result === '异常') {
@@ -15665,8 +16059,13 @@ const requestHandler = async (req, res) => {
           createNotification(lockDb, lockPlan.projectId, '巡检异常提醒', `${lockPlan.title} 巡检发现异常`, 'warning', 'inspection', 'inspectionPlan', lockPlan.id);
           createNotification(lockDb, lockPlan.projectId, '巡检异常已转工单', `${created.ticketId ? '已自动生成整改工单' : '请及时跟进整改'}：${lockPlan.title}`, 'warning', 'ticket-created', 'ticket', created.ticketId || lockPlan.id);
         }
-        await writeDb(lockDb);
-        return { status: 201, body: created };
+        try {
+          await writeDb(lockDb);
+        } catch (error) {
+          removeAttachmentOwnerDir(inspectionUploadDir, created.id);
+          throw error;
+        }
+        return { status: 201, body: sanitizeInspectionExecutionForViewer(created, user) };
       });
       if (execution.status !== 201) return json(res, execution.status, { message: execution.message });
       return json(res, 201, execution.body);
@@ -15685,6 +16084,7 @@ const requestHandler = async (req, res) => {
         const target = (lockDb.inspectionExecutions || []).find(item => item.id === executionId);
         if (!target) return { status: 404, message: '巡检执行记录不存在' };
         if (!canManageInspectionRecord(user, target)) return { status: 403, message: '无权修改该巡检执行记录' };
+        let previousAttachment = null;
         if (body.executedAt !== undefined) target.executedAt = body.executedAt;
         if (body.executor !== undefined) target.executor = body.executor;
         if (body.result !== undefined) target.result = body.result;
@@ -15696,7 +16096,7 @@ const requestHandler = async (req, res) => {
         if (body.issue !== undefined) target.issue = body.issue;
         if (body.suggestion !== undefined) target.suggestion = body.suggestion;
         if (body.nextDate !== undefined) target.nextDate = body.nextDate;
-        if (attachment && attachment.name) {
+        if (attachment && attachment.name && attachment.dataUrl) {
           const attachmentQuotaError = findAttachmentQuotaExceeded({
             items: lockDb.inspectionExecutions,
             userId: user.id,
@@ -15711,14 +16111,30 @@ const requestHandler = async (req, res) => {
             label: '巡检附件'
           });
           if (attachmentQuotaError) return { status: 413, message: attachmentQuotaError };
-          target.attachment = attachment;
+          previousAttachment = target.attachment;
+          target.attachment = await persistInlineAttachment(attachment, {
+            baseDir: inspectionUploadDir,
+            ownerId: target.id,
+            fileNamePrefix: attachment.id || id('inspectionAttachment')
+          });
         }
         // 依据该计划下最新一条执行记录统一刷新状态，避免修改历史记录时错误覆盖计划当前状态。
         const plan = (lockDb.inspectionPlans || []).find(item => item.id === target.planId);
         refreshInspectionPlanFromExecutions(lockDb, target.planId);
         appendAuditLog(lockDb, user, 'update', 'inspectionExecution', executionId, `修改巡检执行记录`, target.projectId || plan?.projectId || '');
-        await writeDb(lockDb);
-        return { status: 200, body: target };
+        try {
+          await writeDb(lockDb);
+        } catch (error) {
+          // 落库失败时回收新附件并保留旧附件，避免数据库与磁盘不一致。
+          if (previousAttachment) {
+            pruneAttachmentOwnerDir(inspectionUploadDir, target.id, [previousAttachment.storagePath]);
+          }
+          throw error;
+        }
+        if (previousAttachment && previousAttachment.storagePath && previousAttachment.storagePath !== target.attachment.storagePath) {
+          try { fs.rmSync(previousAttachment.storagePath, { force: true }); } catch (_) {}
+        }
+        return { status: 200, body: sanitizeInspectionExecutionForViewer(target, user) };
       });
       if (outcome.status !== 200) return json(res, outcome.status, { message: outcome.message });
       return json(res, 200, outcome.body);
@@ -15737,6 +16153,8 @@ const requestHandler = async (req, res) => {
       const plan = (db.inspectionPlans || []).find(item => item.id === target.planId);
       appendAuditLog(db, user, 'delete', 'inspectionExecution', executionId, `删除巡检执行记录 ${target.executedAt || target.id}`, target.projectId || plan?.projectId || '');
       await writeDb(db);
+      // 落库成功后再删除磁盘附件，避免写库失败导致记录仍在但文件已丢失。
+      removeAttachmentOwnerDir(inspectionUploadDir, executionId);
       return json(res, 200, { ok: true });
     }
 
@@ -18580,12 +18998,16 @@ const requestHandler = async (req, res) => {
       const currentSession = (db.sessions || []).find(item => item.token === sessionToken) || null;
       const nextDb = buildImportedDbPreservingCurrentSession(fillMissingSnapshotSecrets(body, db), user, sessionToken, currentSession);
       await restoreDocumentAttachments(nextDb, body.documentAttachments || []);
+      await restoreInspectionAttachments(nextDb, body.inspectionAttachments || []);
+      await restoreLogAttachments(nextDb, body.logAttachments || []);
       const backupFilename = `backup-before-import-${now().replace(/[:.]/g, '-')}.json`;
       await writeJsonFileStreaming(path.join(backupDir, backupFilename), await serializeDbSnapshot(db));
       appendAuditLog(nextDb, user, 'import', 'system', '', `导入系统数据，导入前备份 ${backupFilename}`);
       await writeDb(nextDb);
       // 落库成功后清理旧数据残留的资料附件目录，避免导入后磁盘残留不可达附件。
       pruneDocumentAttachmentDirs(nextDb);
+      pruneInspectionAttachmentDirs(nextDb);
+      pruneLogAttachmentDirs(nextDb);
       await applyHttpsServerConfig(nextDb.systemConfig || {});
       return json(res, 200, { message: '数据导入成功，当前登录状态已保留', backupFilename });
     }
@@ -18637,6 +19059,8 @@ const requestHandler = async (req, res) => {
       // 资料附件存放在磁盘，数据库初始化后 documents 已清空，对应附件文件一并清理，避免占用空间。
       // 放在落库成功之后，避免写库失败时附件已被删除但业务数据未清空。
       clearDirectoryContents(documentsUploadDir);
+      clearDirectoryContents(inspectionUploadDir);
+      clearDirectoryContents(logUploadDir);
       let httpsMsg = '';
       try {
         await applyHttpsServerConfig(nextDb.systemConfig || {});
@@ -18709,10 +19133,15 @@ const requestHandler = async (req, res) => {
       const currentSession = (db.sessions || []).find(item => item.token === sessionToken) || null;
       const nextDb = buildImportedDbPreservingCurrentSession(fillMissingSnapshotSecrets(snapshot, db), user, sessionToken, currentSession);
       await restoreDocumentAttachments(nextDb, snapshot.documentAttachments || []);
+      await restoreInspectionAttachments(nextDb, snapshot.inspectionAttachments || []);
+      await restoreLogAttachments(nextDb, snapshot.logAttachments || []);
       const backupFilename = `backup-before-restore-${now().replace(/[:.]/g, '-')}.json`;
       await writeJsonFileStreaming(path.join(backupDir, backupFilename), await serializeDbSnapshot(db));
       appendAuditLog(nextDb, user, 'restore', 'system', '', `从磁盘备份恢复 ${filename}，恢复前备份 ${backupFilename}`);
       await writeDb(nextDb);
+      pruneDocumentAttachmentDirs(nextDb);
+      pruneInspectionAttachmentDirs(nextDb);
+      pruneLogAttachmentDirs(nextDb);
       await applyHttpsServerConfig(nextDb.systemConfig || {});
       return json(res, 200, { message: '磁盘备份恢复成功，当前登录状态已保留', backupFilename, filename });
     }

@@ -1144,8 +1144,11 @@ async function main() {
   });
   assert(logWithAttachment.status === 201, `创建带现场取证附件的日志失败: ${JSON.stringify(logWithAttachment.data)}`);
   const savedAttachment = (logWithAttachment.data.attachments || [])[0];
-  assert(savedAttachment && savedAttachment.dataUrl === sampleImageDataUrl, '日志附件未正确保存');
+  assert(savedAttachment && !savedAttachment.dataUrl && /^\/api\/logs\/[^/]+\/attachments\/[^/]+$/.test(savedAttachment.downloadUrl || ''), '日志附件应只保存磁盘引用并返回下载地址');
   assert(savedAttachment.capturedAt === '2026-06-20T10:00:00.000Z' && savedAttachment.location?.latitude === 31.2304, '日志附件元数据丢失');
+  // 现场取证图应落盘后可通过下载接口取回原始字节。
+  const downloadedLogAttachment = await request(savedAttachment.downloadUrl, { headers: { cookie: engineerCookie }, captureBytes: true });
+  assert(downloadedLogAttachment.status === 200 && downloadedLogAttachment.bytes?.length > 0, '日志附件下载失败');
   const invalidAttachmentType = await request('/api/logs', {
     method: 'POST',
     headers: { cookie: engineerCookie, 'Content-Type': 'application/json' },
@@ -2004,9 +2007,36 @@ async function main() {
   const execution = await request('/api/inspection-executions', {
     method: 'POST',
     headers: { cookie, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ planId: plan.data.id, executedAt: '2026-06-19T13:00', executor: 'admin', result: '正常', checklist: '回归检查', issue: '发现端口异常', suggestion: '更换交换机', nextDate: '2026-07-01' })
+    body: JSON.stringify({
+      planId: plan.data.id, executedAt: '2026-06-19T13:00', executor: 'admin', result: '正常', checklist: '回归检查', issue: '发现端口异常', suggestion: '更换交换机', nextDate: '2026-07-01',
+      attachment: {
+        id: 'regressionInspectionAttachment',
+        name: '巡检现场.png',
+        mimeType: 'image/png',
+        dataUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
+      }
+    })
   });
   assert(execution.status === 201, '创建巡检执行记录失败');
+  // 巡检附件应落盘，接口只返回下载地址且能取回文件。
+  assert(execution.data.attachment && !execution.data.attachment.dataUrl && /^\/api\/inspection-executions\/[^/]+\/attachment$/.test(execution.data.attachment.downloadUrl || ''), '巡检附件应只保存磁盘引用并返回下载地址');
+  const downloadedInspectionAttachment = await request(execution.data.attachment.downloadUrl, { headers: { cookie }, captureBytes: true });
+  assert(downloadedInspectionAttachment.status === 200 && downloadedInspectionAttachment.bytes?.length > 0, '巡检附件下载失败');
+  // 单文件上限已提升到 100MB：12MB 附件必须被接受并落盘，旧 10MB 限制不再生效。
+  const largeInspectionPayload = Buffer.alloc(12 * 1024 * 1024, 7).toString('base64');
+  const largeExecution = await request('/api/inspection-executions', {
+    method: 'POST',
+    headers: { cookie, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      planId: plan.data.id, executedAt: '2026-06-19T14:00', executor: 'admin', result: '正常', checklist: '大附件检查',
+      attachment: { id: 'regressionLargeInspectionAttachment', name: '大附件.bin', mimeType: 'application/octet-stream', dataUrl: `data:application/octet-stream;base64,${largeInspectionPayload}` }
+    })
+  });
+  assert(largeExecution.status === 201 && largeExecution.data.attachment?.downloadUrl, `12MB 巡检附件应被接受: ${largeExecution.status} ${JSON.stringify(largeExecution.data).slice(0, 200)}`);
+  const downloadedLargeInspection = await request(largeExecution.data.attachment.downloadUrl, { headers: { cookie }, captureBytes: true });
+  assert(downloadedLargeInspection.status === 200 && downloadedLargeInspection.bytes?.length === 12 * 1024 * 1024, '大附件下载字节数不一致');
+  const deleteLargeExecution = await request(`/api/inspection-executions/${largeExecution.data.id}`, { method: 'DELETE', headers: { cookie } });
+  assert(deleteLargeExecution.status === 200, '清理大附件巡检执行记录失败');
   // 计划的下次巡检日必须保留真实值，不能被滚动到未来（否则首页逾期统计恒为 0）
   const plansAfterExecution = await request('/api/inspection-plans', { headers: { cookie } });
   const refreshedPlan = (plansAfterExecution.data.data || []).find(item => item.id === plan.data.id);

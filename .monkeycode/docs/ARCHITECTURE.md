@@ -89,7 +89,7 @@
 - 监控历史：采样写入 `data/monitor-history/<date>.jsonl`，保留 30 天，趋势查询按 5 分钟原始粒度重桶到 5 分钟至 6 小时。
 - 告警状态机：连续 N 次异常（默认 3）触发，维护窗口内标记 `suppressedReason='maintenance'`，静默期内只记事件不再外发。
 - 通知通道：`notificationChannels` 集中存放 Webhook/SMTP 配置，密钥以 `enc:` 前缀加密；投递使用 `setImmediate` 异步执行，失败仅记录 `lastError`。
-- 日志取证附件：图片压缩到长边 1600 后以 dataURL 内联，烧录时间/地点/记录人水印，受单张 3MB、6 张、用户 100MB、项目 1GB 四层配额约束。
+- 日志取证附件：图片压缩到长边 1600 后烧录时间/地点/记录人水印，base64 落盘到 `data/uploads/log-attachments/<logId>/`，数据库只存 `storagePath` 引用；受单张 100MB、6 张、用户 100MB、项目 1GB 配额约束，下载走 `GET /api/logs/:id/attachments/:attachmentId`。
 - PWA：`public/sw.js` 采用壳缓存加网络优先导航，跳过 `/api/`、`/ws`、`/downloads/`；离线草稿按用户隔离写入 localStorage，仅恢复不自动重放。
 
 ## v1.3.0 新增架构点
