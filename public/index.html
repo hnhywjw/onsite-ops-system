@@ -2200,6 +2200,17 @@
     </div>
   </div>
 
+  <div id="attachmentPreviewModal" class="modal-overlay hidden" style="z-index:10050;">
+    <div class="modal-box" style="max-width:900px;width:92vw;">
+      <h3 id="attachmentPreviewTitle" style="word-break:break-all;">附件预览</h3>
+      <div id="attachmentPreviewBody" style="min-height:120px;max-height:72vh;overflow:auto;display:flex;align-items:center;justify-content:center;"></div>
+      <div class="btn-row" style="margin-top:16px;">
+        <button class="secondary" id="attachmentPreviewDownloadBtn" type="button">下载</button>
+        <button class="secondary" data-action="close-modal" data-modal="attachmentPreviewModal">关闭</button>
+      </div>
+    </div>
+  </div>
+
   <div id="documentEditModal" class="modal-overlay hidden">
     <div class="modal-box" style="max-width:560px;">
       <h3>编辑资料</h3>
@@ -4895,6 +4906,158 @@
       }
     }
 
+    // 统一附件在线预览：按响应 MIME 渲染图片/PDF/文本，其他类型回退为下载。
+    const attachmentPreviewState = { objectUrl: '', blob: null, filename: '', downloadUrl: '', headers: {}, downloadMethod: 'GET' };
+
+    function resetAttachmentPreview() {
+      if (attachmentPreviewState.objectUrl) {
+        URL.revokeObjectURL(attachmentPreviewState.objectUrl);
+      }
+      attachmentPreviewState.objectUrl = '';
+      attachmentPreviewState.blob = null;
+      attachmentPreviewState.filename = '';
+      attachmentPreviewState.downloadUrl = '';
+      attachmentPreviewState.headers = {};
+      attachmentPreviewState.downloadMethod = 'GET';
+      const body = document.getElementById('attachmentPreviewBody');
+      if (body) body.innerHTML = '';
+    }
+
+    function renderAttachmentPreviewMessage(message) {
+      const body = document.getElementById('attachmentPreviewBody');
+      if (!body) return;
+      body.innerHTML = '';
+      const tip = document.createElement('div');
+      tip.style.color = 'var(--sub)';
+      tip.style.padding = '24px';
+      tip.style.textAlign = 'center';
+      tip.textContent = message;
+      body.appendChild(tip);
+    }
+
+    function triggerBlobDownload(blob, filename) {
+      const objectUrl = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = objectUrl;
+      link.download = filename || 'download';
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 0);
+    }
+
+    async function openAttachmentPreview(options = {}) {
+      const { url, downloadUrl, headers, filename, title, fallbackBlob, downloadMethod, downloadHeaders } = options;
+      resetAttachmentPreview();
+      const body = document.getElementById('attachmentPreviewBody');
+      const titleEl = document.getElementById('attachmentPreviewTitle');
+      const downloadBtn = document.getElementById('attachmentPreviewDownloadBtn');
+      if (!body || !titleEl || !downloadBtn) return;
+      titleEl.textContent = title || filename || '附件预览';
+      attachmentPreviewState.filename = filename || 'download';
+      attachmentPreviewState.downloadUrl = downloadUrl || url || '';
+      attachmentPreviewState.headers = headers || {};
+      attachmentPreviewState.downloadMethod = String(downloadMethod || 'GET').toUpperCase();
+      if (downloadHeaders) attachmentPreviewState.headers = downloadHeaders;
+      downloadBtn.disabled = false;
+      renderAttachmentPreviewMessage('加载中...');
+      openModal('attachmentPreviewModal');
+      try {
+        let blob = fallbackBlob;
+        let contentType = blob ? blob.type : '';
+        if (!blob) {
+          // 旧内联附件是 dataURL，直接解析为 blob，避免受 connect-src 限制。
+          if (/^data:/i.test(String(url || ''))) {
+            const match = /^data:([^;,]*)(;base64)?,(.*)$/is.exec(String(url));
+            if (!match) throw new Error('附件数据格式无效');
+            const binary = match[2] ? atob(match[3]) : decodeURIComponent(match[3]);
+            const bytes = new Uint8Array(binary.length);
+            for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+            contentType = match[1] || 'application/octet-stream';
+            blob = new Blob([bytes], { type: contentType });
+          } else {
+            const response = await fetch(buildAuthenticatedUrl(url), { credentials: 'include', headers: headers || {} });
+            if (!response.ok) {
+              let message = response.status === 415 ? '该附件类型不支持在线预览，请下载后查看' : '附件加载失败';
+              try {
+                const payload = await response.json();
+                if (payload && payload.message) message = payload.message;
+              } catch (_) {}
+              throw new Error(message);
+            }
+            blob = await response.blob();
+            contentType = response.headers.get('content-type') || blob.type || '';
+          }
+        }
+        attachmentPreviewState.blob = blob;
+        const declared = String(contentType || '').split(';')[0].trim().toLowerCase();
+        const objectUrl = URL.createObjectURL(blob);
+        attachmentPreviewState.objectUrl = objectUrl;
+        body.innerHTML = '';
+        if (declared.startsWith('image/')) {
+          const img = document.createElement('img');
+          img.src = objectUrl;
+          img.alt = filename || '附件图片';
+          img.style.maxWidth = '100%';
+          img.style.maxHeight = '72vh';
+          img.style.borderRadius = '6px';
+          body.appendChild(img);
+        } else if (declared === 'application/pdf') {
+          const frame = document.createElement('iframe');
+          frame.src = objectUrl;
+          frame.title = filename || 'PDF 预览';
+          frame.style.width = '100%';
+          frame.style.height = '72vh';
+          frame.style.border = '0';
+          body.appendChild(frame);
+        } else if (declared === 'text/plain' || declared === 'application/json') {
+          if (blob.size > 2 * 1024 * 1024) {
+            renderAttachmentPreviewMessage('文本文件较大，请下载后查看');
+          } else {
+            const content = await blob.text();
+            const pre = document.createElement('pre');
+            pre.style.width = '100%';
+            pre.style.margin = '0';
+            pre.style.whiteSpace = 'pre-wrap';
+            pre.style.wordBreak = 'break-all';
+            pre.style.textAlign = 'left';
+            pre.textContent = content;
+            body.appendChild(pre);
+          }
+        } else {
+          renderAttachmentPreviewMessage('该附件类型暂不支持在线预览，请下载后查看');
+        }
+      } catch (error) {
+        renderAttachmentPreviewMessage(error.message || '附件加载失败');
+      }
+    }
+
+    function downloadPreviewedAttachment() {
+      // 优先下载原始文件；Office/文本预览时 blob 是解析后的文本，不能作为下载内容。
+      const target = attachmentPreviewState.downloadUrl;
+      const fallback = () => {
+        if (attachmentPreviewState.blob) triggerBlobDownload(attachmentPreviewState.blob, attachmentPreviewState.filename);
+      };
+      if (!target) { fallback(); return; }
+      if (/^data:/i.test(target)) {
+        const match = /^data:([^;,]*)(;base64)?,(.*)$/is.exec(target);
+        if (!match) { fallback(); return; }
+        const binary = match[2] ? atob(match[3]) : decodeURIComponent(match[3]);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+        triggerBlobDownload(new Blob([bytes], { type: match[1] || 'application/octet-stream' }), attachmentPreviewState.filename);
+        return;
+      }
+      // 受保护附件需要带访问令牌，改用请求后下载，避免新窗口缺失自定义头。
+      fetch(buildAuthenticatedUrl(target), { method: attachmentPreviewState.downloadMethod, credentials: 'include', headers: attachmentPreviewState.headers })
+        .then(response => {
+          if (!response.ok) throw new Error('下载失败');
+          return response.blob();
+        })
+        .then(blob => triggerBlobDownload(blob, attachmentPreviewState.filename))
+        .catch(() => fallback());
+    }
+
     function setMessage(id, text, type = 'success') {
       const box = document.getElementById(id);
       if (box) {
@@ -7349,12 +7512,14 @@
       if (!attachment) return '-';
       if (typeof attachment === 'string') return esc(attachment);
       const name = esc(attachment.name || '-');
-      // 新数据落盘后仅返回下载地址；旧内联数据继续兼容 dataURL。
-      const href = String(attachment.downloadUrl || attachment.dataUrl || '');
+      // 落盘数据返回预览/下载地址，旧内联数据仍可回退到 dataURL。
+      const previewHref = String(attachment.previewUrl || attachment.downloadUrl || attachment.dataUrl || '');
+      const downloadHref = String(attachment.downloadUrl || attachment.dataUrl || '');
       // 仅允许图片/文档 data URL 或站内相对地址，阻断 javascript: 等危险协议。
-      const safeHref = /^data:(image|application)\//i.test(href) || href.startsWith('/') ? attrEsc(href) : '';
-      if (!safeHref) return name;
-      return `<a href="${safeHref}" download="${attrEsc(attachment.name || '')}">${name}</a>`;
+      const safePreview = /^data:(image|application)\//i.test(previewHref) || previewHref.startsWith('/') ? previewHref : '';
+      const safeDownload = /^data:(image|application)\//i.test(downloadHref) || downloadHref.startsWith('/') ? downloadHref : '';
+      if (!safePreview) return name;
+      return `<div class="toolbar" style="gap:6px;"><button class="secondary" type="button" data-action="preview-inspection-attachment" data-preview-url="${attrEsc(safePreview)}" data-download-url="${attrEsc(safeDownload)}" data-name="${attrEsc(attachment.name || '')}" data-title="${attrEsc(attachment.name || '巡检附件')}">预览</button><a href="${attrEsc(safeDownload || safePreview)}" download="${attrEsc(attachment.name || '')}">${name}</a></div>`;
     }
 
     async function readInspectionAttachment(file) {
@@ -9179,7 +9344,7 @@
                <td><div class="toolbar"><button class="secondary" data-action="view-log-detail" data-id="${item.id}" type="button">${expanded ? '收起' : '详情'}</button>${logMutate ? `<button class="secondary" data-action="edit-log" data-id="${item.id}" type="button">修改</button><button class="secondary" data-action="delete-log" data-id="${item.id}" type="button" style="background:#fee2e2;color:#dc2626;border-color:#fecaca;">删除</button>` : ''}</div></td>
 
             </tr>
-            ${expanded ? `<tr><td colspan="7"><div class="card" style="margin: 8px 0;"><div class="muted" style="margin-bottom: 8px;">工单详情</div><div class="grid-form" style="grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));"><div><div class="muted">派单时间</div><div>${esc(item.date || '-')}</div></div><div><div class="muted">派单部门</div><div>${esc(item.dispatchDepartment || '-')}</div></div><div><div class="muted">派单人</div><div>${esc(item.dispatcher || '-')}</div></div><div><div class="muted">工单类型</div><div>${esc(item.ticketType || '-')}</div></div><div><div class="muted">接单人</div><div>${esc(item.assignee || '-')}</div></div><div><div class="muted">关联项目</div><div>${esc(formatProjectDisplayById(item.projectId))}</div></div><div><div class="muted">关联资产</div><div>${esc(formatAssetName(item.assetId))}</div></div><div><div class="muted">工单位置</div><div>${esc(item.relatedTarget || '-')}</div></div><div><div class="muted">处理结果</div><div>${esc(item.result || '-')}</div></div><div><div class="muted">工单用时（小时）</div><div>${esc(item.durationHours)}</div></div></div><div class="muted" style="margin: 12px 0 8px;">工单内容</div><div style="white-space:pre-wrap;">${esc(item.event || '-')}</div><div class="muted" style="margin: 12px 0 8px;">处理过程</div><div style="white-space:pre-wrap;">${esc(item.process || '暂无处理过程')}</div><div class="muted" style="margin: 12px 0 8px;">结论</div><div style="white-space:pre-wrap;">${esc(item.conclusion || '-')}</div><div class="muted" style="margin: 12px 0 8px;">备注</div><div style="white-space:pre-wrap;">${esc(item.remark || '-')}</div>${(item.attachments || []).length ? `<div class="muted" style="margin: 12px 0 8px;">现场取证（${item.attachments.length}）</div><div style="display:flex;gap:10px;flex-wrap:wrap;">${item.attachments.map(attachment => `<a href="${esc(attachment.downloadUrl || attachment.dataUrl || '')}" download="${esc(attachment.name)}" title="${esc(attachment.watermark || attachment.name)}"><img src="${esc(attachment.downloadUrl || attachment.dataUrl || '')}" alt="${esc(attachment.name)}" style="width:150px;height:110px;object-fit:cover;border-radius:6px;border:1px solid #cbd5e1;" /></a>`).join('')}</div>` : ''}</div></td></tr>` : ''}`;
+            ${expanded ? `<tr><td colspan="7"><div class="card" style="margin: 8px 0;"><div class="muted" style="margin-bottom: 8px;">工单详情</div><div class="grid-form" style="grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));"><div><div class="muted">派单时间</div><div>${esc(item.date || '-')}</div></div><div><div class="muted">派单部门</div><div>${esc(item.dispatchDepartment || '-')}</div></div><div><div class="muted">派单人</div><div>${esc(item.dispatcher || '-')}</div></div><div><div class="muted">工单类型</div><div>${esc(item.ticketType || '-')}</div></div><div><div class="muted">接单人</div><div>${esc(item.assignee || '-')}</div></div><div><div class="muted">关联项目</div><div>${esc(formatProjectDisplayById(item.projectId))}</div></div><div><div class="muted">关联资产</div><div>${esc(formatAssetName(item.assetId))}</div></div><div><div class="muted">工单位置</div><div>${esc(item.relatedTarget || '-')}</div></div><div><div class="muted">处理结果</div><div>${esc(item.result || '-')}</div></div><div><div class="muted">工单用时（小时）</div><div>${esc(item.durationHours)}</div></div></div><div class="muted" style="margin: 12px 0 8px;">工单内容</div><div style="white-space:pre-wrap;">${esc(item.event || '-')}</div><div class="muted" style="margin: 12px 0 8px;">处理过程</div><div style="white-space:pre-wrap;">${esc(item.process || '暂无处理过程')}</div><div class="muted" style="margin: 12px 0 8px;">结论</div><div style="white-space:pre-wrap;">${esc(item.conclusion || '-')}</div><div class="muted" style="margin: 12px 0 8px;">备注</div><div style="white-space:pre-wrap;">${esc(item.remark || '-')}</div>${(item.attachments || []).length ? `<div class="muted" style="margin: 12px 0 8px;">现场取证（${item.attachments.length}）</div><div style="display:flex;gap:10px;flex-wrap:wrap;">${item.attachments.map(attachment => `<button type="button" data-action="preview-log-attachment" data-preview-url="${attrEsc(attachment.previewUrl || attachment.downloadUrl || attachment.dataUrl || '')}" data-download-url="${attrEsc(attachment.downloadUrl || attachment.dataUrl || '')}" data-name="${attrEsc(attachment.name)}" data-title="${attrEsc(attachment.watermark || attachment.name)}" title="${esc(attachment.watermark || attachment.name)}" style="padding:0;border:0;background:none;cursor:zoom-in;"><img src="${esc(attachment.previewUrl || attachment.downloadUrl || attachment.dataUrl || '')}" alt="${esc(attachment.name)}" style="width:150px;height:110px;object-fit:cover;border-radius:6px;border:1px solid #cbd5e1;" /></button>`).join('')}</div>` : ''}</div></td></tr>` : ''}`;
         }).join('') || '<tr><td colspan="7">暂无数据</td></tr>';
       document.getElementById('logPageInfo').textContent = `第 ${state.logPage} / ${totalPages} 页`;
       document.getElementById('logPrevBtn').disabled = state.logPage <= 1;
@@ -9529,7 +9694,7 @@
             : '';
           const viewBtn = item.type === 'device'
             ? `<button class="secondary" data-action="view-document" data-id="${item.id}" type="button">查看</button>`
-            : `<button class="secondary" data-action="download-document" data-id="${item.id}" type="button">下载</button>`;
+            : `<button class="secondary" data-action="preview-document" data-id="${item.id}" type="button">预览</button><button class="secondary" data-action="download-document" data-id="${item.id}" type="button">下载</button>`;
           let brandModel = '-';
           if (item.brand || item.model) {
             brandModel = esc([item.brand, item.model].filter(Boolean).join(' | '));
@@ -9589,6 +9754,17 @@
         closeModal('documentPasswordModal');
         if (pendingDocumentAction === 'view') {
           await showDocumentDetail(id, result.token, result.loginPassword);
+        } else if (pendingDocumentAction === 'preview') {
+          const item = state.documents.find(d => d.id === id);
+          if (item && item.attachmentName) {
+            await openAttachmentPreview({
+              url: `/api/documents/${id}/download?inline=1`,
+              downloadUrl: `/api/documents/${id}/download`,
+              headers: { 'X-Document-Access-Token': result.token },
+              filename: item.attachmentName,
+              title: item.title ? `${item.title} · ${item.attachmentName}` : item.attachmentName
+            });
+          }
         } else if (pendingDocumentAction === 'download') {
           const item = state.documents.find(d => d.id === id);
           if (item && item.attachmentName) {
@@ -10264,6 +10440,7 @@
         const asset = state.assets.find(entry => entry.id === item.assetId);
         const isSelected = state.configBackupDiffBaseId === item.id;
         const actions = [
+          canEditProjectRecord(item) && item.status === '成功' ? `<button class="secondary" data-action="preview-config-backup-record" data-id="${item.id}" data-filename="${esc(item.filename || 'config-backup.txt')}" type="button">预览</button>` : '',
           canEditProjectRecord(item) && item.status === '成功' ? `<button class="secondary" data-action="download-config-backup-record" data-id="${item.id}" data-filename="${esc(item.filename || 'config-backup.txt')}" type="button">下载</button>` : '',
           canEditProjectRecord(item) && item.status === '成功' ? `<button class="secondary" data-action="diff-config-backup-record" data-id="${item.id}" type="button" style="${isSelected ? 'background:#dbeafe;color:#1d4ed8;border-color:#93c5fd;' : ''}">${isSelected ? '对比 (已选A)' : '对比'}</button>` : '',
           canMutateOwnedRecord(item, 'createdBy') ? `<button class="secondary" data-action="delete-config-backup-record" data-id="${item.id}" type="button">删除</button>` : ''
@@ -15775,6 +15952,26 @@
       const button = event.target.closest('button[data-action]');
       if (!button) return;
       try {
+        if (button.dataset.action === 'preview-config-backup-record') {
+          // 配置备份下载接口为 POST，预览时先取回文本再交给统一预览弹窗渲染。
+          const headers = {};
+          if (state.csrfToken) headers['X-CSRF-Token'] = state.csrfToken;
+          const response = await fetch(buildAuthenticatedUrl(`/api/ai-inspection/config-backup/records/${button.dataset.id}/download`), {
+            method: 'POST',
+            credentials: 'include',
+            headers
+          });
+          if (!response.ok) throw new Error('配置备份加载失败');
+          const blob = await response.blob();
+          await openAttachmentPreview({
+            filename: button.dataset.filename || 'config-backup.txt',
+            title: button.dataset.filename || '配置备份预览',
+            fallbackBlob: blob.type ? blob : new Blob([blob], { type: 'text/plain' }),
+            downloadUrl: `/api/ai-inspection/config-backup/records/${button.dataset.id}/download`,
+            downloadMethod: 'POST',
+            downloadHeaders: headers
+          });
+        }
         if (button.dataset.action === 'download-config-backup-record') {
           await downloadReport(`/api/ai-inspection/config-backup/records/${button.dataset.id}/download`, button.dataset.filename || 'config-backup.txt');
         }
@@ -17378,6 +17575,31 @@
       }
     });
 
+    // 巡检附件预览按钮：数据来自列表渲染的 data-* 属性，统一走附件预览弹窗。
+    document.addEventListener('click', event => {
+      const button = event.target.closest('[data-action="preview-inspection-attachment"]');
+      if (!button) return;
+      event.preventDefault();
+      openAttachmentPreview({
+        url: button.dataset.previewUrl || '',
+        downloadUrl: button.dataset.downloadUrl || button.dataset.previewUrl || '',
+        filename: button.dataset.name || '巡检附件',
+        title: button.dataset.title || button.dataset.name || '巡检附件'
+      });
+    });
+
+    document.addEventListener('click', event => {
+      const button = event.target.closest('[data-action="preview-log-attachment"]');
+      if (!button) return;
+      event.preventDefault();
+      openAttachmentPreview({
+        url: button.dataset.previewUrl || '',
+        downloadUrl: button.dataset.downloadUrl || button.dataset.previewUrl || '',
+        filename: button.dataset.name || '现场取证图片',
+        title: button.dataset.title || button.dataset.name || '现场取证图片'
+      });
+    });
+
     document.addEventListener('click', event => {
       const button = event.target.closest('[data-action="clear-draft"]');
       if (!button) return;
@@ -17510,6 +17732,9 @@
     document.getElementById('documentEditModal').addEventListener('modalClosed', () => { delete state.editDocumentAccessKey; });
     document.getElementById('documentPasswordModal').addEventListener('click', function(e) { if (e.target === this) closeModal('documentPasswordModal'); });
     document.getElementById('documentDetailModal').addEventListener('click', function(e) { if (e.target === this) closeModal('documentDetailModal'); });
+    document.getElementById('attachmentPreviewModal').addEventListener('click', function(e) { if (e.target === this) closeModal('attachmentPreviewModal'); });
+    document.getElementById('attachmentPreviewModal').addEventListener('modalClosed', resetAttachmentPreview);
+    document.getElementById('attachmentPreviewDownloadBtn').addEventListener('click', downloadPreviewedAttachment);
     document.getElementById('configBackupDiffModal').addEventListener('click', function(e) { if (e.target === this) closeModal('configBackupDiffModal'); });
 
     document.getElementById('workbenchPanel').addEventListener('click', event => {
@@ -17534,6 +17759,7 @@
       if (!btn) return;
       const id = btn.dataset.id;
       if (btn.dataset.action === 'view-document') { promptDocumentPassword(id, 'view'); }
+      if (btn.dataset.action === 'preview-document') { promptDocumentPassword(id, 'preview'); }
       if (btn.dataset.action === 'download-document') { promptDocumentPassword(id, 'download'); }
       if (btn.dataset.action === 'edit-document') { promptDocumentPassword(id, 'edit'); }
       if (btn.dataset.action === 'delete-document') { removeDocument(id); }

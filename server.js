@@ -10,6 +10,7 @@ const os = require('os');
 const net = require('net');
 const dgram = require('dgram');
 const dns = require('dns').promises;
+const zlib = require('zlib');
 const mysql = require('mysql2/promise');
 const { WebSocketServer } = require('ws');
 const packageInfo = require('./package.json');
@@ -2526,6 +2527,7 @@ function sanitizeInspectionExecutionForViewer(item, viewer) {
     const downloadUrl = attachment && typeof attachment === 'object' && (attachment.storagePath || attachment.dataUrl)
       ? `/api/inspection-executions/${encodeURIComponent(item.id)}/attachment`
       : '';
+    const previewUrl = downloadUrl ? `${downloadUrl}?inline=1` : '';
     return {
       ...item,
       attachment: attachment && typeof attachment === 'object'
@@ -2535,7 +2537,8 @@ function sanitizeInspectionExecutionForViewer(item, viewer) {
             mimeType: attachment.mimeType || '',
             size: attachment.size || 0,
             dataUrl: attachment.dataUrl || '',
-            downloadUrl
+            downloadUrl,
+            previewUrl
           }
         : attachment
     };
@@ -2561,6 +2564,7 @@ function presentLogForApi(log) {
       const downloadUrl = attachment.storagePath || attachment.dataUrl
         ? `${base}/${encodeURIComponent(attachment.id)}`
         : '';
+      const previewUrl = downloadUrl ? `${downloadUrl}?inline=1` : '';
       return {
         id: attachment.id || '',
         name: attachment.name || '',
@@ -2570,7 +2574,8 @@ function presentLogForApi(log) {
         location: attachment.location || null,
         watermark: attachment.watermark || '',
         dataUrl: attachment.dataUrl || '',
-        downloadUrl
+        downloadUrl,
+        previewUrl
       };
     })
   };
@@ -6487,12 +6492,12 @@ function createNonce() {
 }
 
 function buildNonceHeaderValue(nonce) {
-  return `default-src 'self'; script-src 'self' 'nonce-${nonce}'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'; worker-src 'self'; manifest-src 'self'`;
+  return `default-src 'self'; script-src 'self' 'nonce-${nonce}'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; font-src 'self' data:; object-src 'none'; frame-src 'self' blob:; base-uri 'self'; frame-ancestors 'none'; form-action 'self'; worker-src 'self'; manifest-src 'self'`;
 }
 
 function buildSecurityHeaders(extraHeaders = {}, nonce = '') {
   // 脚本只允许同源文件与携带本次 nonce 的内联块；样式保留 unsafe-inline 以支持大量行内 style。
-  const csp = nonce ? buildNonceHeaderValue(nonce) : "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'; worker-src 'self'; manifest-src 'self'";
+  const csp = nonce ? buildNonceHeaderValue(nonce) : "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; font-src 'self' data:; object-src 'none'; frame-src 'self' blob:; base-uri 'self'; frame-ancestors 'none'; form-action 'self'; worker-src 'self'; manifest-src 'self'";
   const headers = {
     'X-Content-Type-Options': 'nosniff',
     'X-Frame-Options': 'DENY',
@@ -6504,6 +6509,191 @@ function buildSecurityHeaders(extraHeaders = {}, nonce = '') {
   };
   if (isProduction) headers['Strict-Transport-Security'] = 'max-age=31536000; includeSubDomains';
   return headers;
+}
+
+// 在线预览仅放开无脚本执行风险的格式，其余类型仍强制下载，避免同源内联 HTML/SVG 造成 XSS。
+const previewableAttachmentExtensions = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.bmp': 'image/bmp',
+  '.pdf': 'application/pdf',
+  '.txt': 'text/plain; charset=utf-8',
+  '.log': 'text/plain; charset=utf-8',
+  '.csv': 'text/plain; charset=utf-8',
+  '.md': 'text/plain; charset=utf-8',
+  '.json': 'application/json; charset=utf-8'
+};
+
+function isPreviewableAttachmentMimeType(mimeType) {
+  const value = String(mimeType || '').split(';')[0].trim().toLowerCase();
+  return ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/bmp', 'application/pdf', 'text/plain', 'application/json'].includes(value);
+}
+
+// 优先采用记录的 MIME，缺失或为通用二进制时按扩展名推断，保证预览时浏览器能正确渲染。
+function resolveAttachmentPreviewContentType(mimeType, filename) {
+  const declared = String(mimeType || '').split(';')[0].trim().toLowerCase();
+  const ext = path.extname(String(filename || '')).toLowerCase();
+  const inferred = previewableAttachmentExtensions[ext] || '';
+  // 已声明的可预览类型优先；其余情况（缺失、通用二进制或未知类型）退回按扩展名推断。
+  if (declared && declared !== 'application/octet-stream' && isPreviewableAttachmentMimeType(declared)) {
+    return declared;
+  }
+  return inferred;
+}
+
+function buildAttachmentDisposition(filename, inline) {
+  return `${inline ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(filename || 'download')}`;
+}
+
+// Office Open XML 实为 ZIP 包，直接解析关键 XML 提取纯文本用于预览，避免引入额外依赖或执行脚本。
+const officePreviewExtensions = ['.docx', '.xlsx', '.pptx'];
+const officePreviewMaxInputBytes = 25 * 1024 * 1024;
+const officePreviewMaxEntryBytes = 20 * 1024 * 1024;
+
+function getOfficePreviewExtension(filename) {
+  const ext = path.extname(String(filename || '')).toLowerCase();
+  return officePreviewExtensions.includes(ext) ? ext : '';
+}
+
+function decodeXmlText(value) {
+  return String(value || '')
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
+      const code = parseInt(hex, 16);
+      return code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '';
+    })
+    .replace(/&#(\d+);/g, (_, dec) => {
+      const code = parseInt(dec, 10);
+      return code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '';
+    })
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&');
+}
+
+// 解析 ZIP 中央目录并按需解压单个条目，返回 { name: Buffer }，限制单条解压体积防止压缩炸弹。
+function readZipEntries(buffer) {
+  const entries = new Map();
+  if (!Buffer.isBuffer(buffer) || buffer.length < 22) return entries;
+  let eocd = -1;
+  const scanStart = Math.max(0, buffer.length - 65557);
+  for (let i = buffer.length - 22; i >= scanStart; i -= 1) {
+    if (buffer.readUInt32LE(i) === 0x06054b50) { eocd = i; break; }
+  }
+  if (eocd === -1) return entries;
+  const total = buffer.readUInt16LE(eocd + 10);
+  let offset = buffer.readUInt32LE(eocd + 16);
+  for (let index = 0; index < total; index += 1) {
+    if (offset + 46 > buffer.length || buffer.readUInt32LE(offset) !== 0x02014b50) break;
+    const method = buffer.readUInt16LE(offset + 10);
+    const compressedSize = buffer.readUInt32LE(offset + 20);
+    const uncompressedSize = buffer.readUInt32LE(offset + 24);
+    const nameLength = buffer.readUInt16LE(offset + 28);
+    const extraLength = buffer.readUInt16LE(offset + 30);
+    const commentLength = buffer.readUInt16LE(offset + 32);
+    const localOffset = buffer.readUInt32LE(offset + 42);
+    const name = buffer.slice(offset + 46, offset + 46 + nameLength).toString('utf8');
+    offset += 46 + nameLength + extraLength + commentLength;
+    if (uncompressedSize > officePreviewMaxEntryBytes) continue;
+    if (localOffset + 30 > buffer.length || buffer.readUInt32LE(localOffset) !== 0x04034b50) continue;
+    const localNameLength = buffer.readUInt16LE(localOffset + 26);
+    const localExtraLength = buffer.readUInt16LE(localOffset + 28);
+    const dataStart = localOffset + 30 + localNameLength + localExtraLength;
+    const dataEnd = dataStart + compressedSize;
+    if (dataEnd > buffer.length) continue;
+    const raw = buffer.slice(dataStart, dataEnd);
+    try {
+      if (method === 0) entries.set(name, raw);
+      else if (method === 8) entries.set(name, zlib.inflateRawSync(raw, { maxOutputLength: officePreviewMaxEntryBytes }));
+    } catch (_) {}
+  }
+  return entries;
+}
+
+function xmlToPlainText(xml, { paragraphTag = 'p', tabTag = 'tab' } = {}) {
+  let value = String(xml || '');
+  value = value.replace(new RegExp(`</(?:\\w+:)?${paragraphTag}>`, 'g'), '\n');
+  if (tabTag) value = value.replace(new RegExp(`<(?:\\w+:)?${tabTag}\\s*/>`, 'g'), '\t');
+  value = value.replace(/<[^>]+>/g, '');
+  return decodeXmlText(value).replace(/\n{3,}/g, '\n\n').trim();
+}
+
+function extractDocxPreview(buffer) {
+  const entries = readZipEntries(buffer);
+  const doc = entries.get('word/document.xml');
+  if (!doc) return '';
+  return xmlToPlainText(doc.toString('utf8'));
+}
+
+function extractPptxPreview(buffer) {
+  const entries = readZipEntries(buffer);
+  const slides = Array.from(entries.keys())
+    .filter(name => /^ppt\/slides\/slide\d+\.xml$/.test(name))
+    .sort((a, b) => Number(a.match(/(\d+)/)[1]) - Number(b.match(/(\d+)/)[1]));
+  const parts = [];
+  slides.forEach((name, index) => {
+    const text = xmlToPlainText(entries.get(name).toString('utf8'));
+    parts.push(`--- 第 ${index + 1} 页 ---\n${text || '(无文本)'}`);
+  });
+  return parts.join('\n\n');
+}
+
+function extractXlsxPreview(buffer) {
+  const entries = readZipEntries(buffer);
+  const sharedXml = entries.get('xl/sharedStrings.xml');
+  const sharedStrings = [];
+  if (sharedXml) {
+    const matches = sharedXml.toString('utf8').match(/<si\b[\s\S]*?<\/si>/g) || [];
+    for (const si of matches) {
+      const texts = si.match(/<t\b[^>]*>([\s\S]*?)<\/t>/g) || [];
+      sharedStrings.push(texts.map(item => decodeXmlText(item.replace(/<[^>]+>/g, ''))).join(''));
+    }
+  }
+  const sheets = Array.from(entries.keys())
+    .filter(name => /^xl\/worksheets\/sheet\d+\.xml$/.test(name))
+    .sort((a, b) => Number(a.match(/(\d+)/)[1]) - Number(b.match(/(\d+)/)[1]));
+  const parts = [];
+  sheets.forEach((name, index) => {
+    const xml = entries.get(name).toString('utf8');
+    const rows = xml.match(/<row\b[\s\S]*?<\/row>/g) || [];
+    const lines = rows.map(row => {
+      const cells = row.match(/<c\b[\s\S]*?<\/c>/g) || [];
+      return cells.map(cell => {
+        const typeMatch = /<c\b[^>]*\bt="([^"]+)"/.exec(cell);
+        const type = typeMatch ? typeMatch[1] : '';
+        if (type === 's') {
+          const v = /<v>([\s\S]*?)<\/v>/.exec(cell);
+          const idx = v ? parseInt(v[1], 10) : -1;
+          return Number.isInteger(idx) && sharedStrings[idx] !== undefined ? sharedStrings[idx] : '';
+        }
+        const inline = /<is>([\s\S]*?)<\/is>/.exec(cell);
+        if (inline) {
+          return decodeXmlText((inline[1].match(/<t\b[^>]*>([\s\S]*?)<\/t>/g) || []).map(item => item.replace(/<[^>]+>/g, '')).join(''));
+        }
+        const v = /<v>([\s\S]*?)<\/v>/.exec(cell);
+        return v ? decodeXmlText(v[1]) : '';
+      }).join('\t');
+    }).filter(line => line.trim());
+    parts.push(`--- 工作表 ${index + 1} ---\n${lines.join('\n') || '(无内容)'}`);
+  });
+  return parts.join('\n\n');
+}
+
+function buildOfficePreviewText(buffer, filename) {
+  if (!Buffer.isBuffer(buffer) || buffer.length === 0 || buffer.length > officePreviewMaxInputBytes) return '';
+  const ext = getOfficePreviewExtension(filename);
+  try {
+    if (ext === '.docx') return extractDocxPreview(buffer);
+    if (ext === '.pptx') return extractPptxPreview(buffer);
+    if (ext === '.xlsx') return extractXlsxPreview(buffer);
+  } catch (_) {
+    return '';
+  }
+  return '';
 }
 
 function json(res, status, data, extraHeaders = {}) {
@@ -15137,10 +15327,36 @@ const requestHandler = async (req, res) => {
       if (!attachment) return json(res, 404, { message: '附件不存在' });
       const filename = attachment.name || 'attachment';
       const inline = decodeAttachmentDataUrl(attachment.dataUrl);
+      const inlinePreview = reqUrl.searchParams.get('inline') === '1';
+      const previewContentType = inlinePreview
+        ? resolveAttachmentPreviewContentType(attachment.mimeType, filename)
+        : '';
+      if (inlinePreview && !previewContentType) {
+        // 图片/PDF/文本之外的 Office 文档在内存中解析文本后以纯文本返回。
+        if (!getOfficePreviewExtension(filename)) {
+          return json(res, 415, { message: '该附件类型不支持在线预览' });
+        }
+        let officeBuffer = null;
+        if (attachment.storagePath && isLogAttachmentPathSafe(attachment.storagePath) && fs.existsSync(attachment.storagePath)) {
+          const stat = fs.statSync(attachment.storagePath);
+          if (stat.size <= officePreviewMaxInputBytes) officeBuffer = fs.readFileSync(attachment.storagePath);
+        } else if (inline) {
+          officeBuffer = inline.buffer;
+        }
+        const previewText = officeBuffer ? buildOfficePreviewText(officeBuffer, filename) : '';
+        if (!previewText) return json(res, 415, { message: '该附件暂无法解析预览，请下载后查看' });
+        const previewBuffer = Buffer.from(previewText, 'utf8');
+        res.writeHead(200, buildSecurityHeaders({
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Content-Disposition': buildAttachmentDisposition(filename, true),
+          'Content-Length': previewBuffer.length
+        }));
+        return res.end(previewBuffer);
+      }
       if (attachment.storagePath && isLogAttachmentPathSafe(attachment.storagePath) && fs.existsSync(attachment.storagePath)) {
         res.writeHead(200, buildSecurityHeaders({
-          'Content-Type': attachment.mimeType || 'application/octet-stream',
-          'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`,
+          'Content-Type': previewContentType || attachment.mimeType || 'application/octet-stream',
+          'Content-Disposition': buildAttachmentDisposition(filename, inlinePreview),
           'Content-Length': fs.statSync(attachment.storagePath).size
         }));
         const stream = fs.createReadStream(attachment.storagePath);
@@ -15149,8 +15365,8 @@ const requestHandler = async (req, res) => {
       }
       if (inline) {
         res.writeHead(200, buildSecurityHeaders({
-          'Content-Type': attachment.mimeType || inline.mimeType || 'application/octet-stream',
-          'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`,
+          'Content-Type': previewContentType || attachment.mimeType || inline.mimeType || 'application/octet-stream',
+          'Content-Disposition': buildAttachmentDisposition(filename, inlinePreview),
           'Content-Length': inline.buffer.length
         }));
         return res.end(inline.buffer);
@@ -15772,11 +15988,37 @@ const requestHandler = async (req, res) => {
       if (!isPathInsideDirectory(documentsUploadDir, target.attachmentPath)) {
         return json(res, 404, { message: '附件文件不存在' });
       }
-      appendAuditLog(db, user, 'access', 'document', docId, `下载资料附件 ${target.title}`, target.projectId);
+      const inlinePreview = reqUrl.searchParams.get('inline') === '1';
+      const previewContentType = inlinePreview
+        ? resolveAttachmentPreviewContentType('', target.attachmentName || target.attachmentPath)
+        : '';
+      let officePreviewBuffer = null;
+      if (inlinePreview && !previewContentType) {
+        // Office 文档通过解析 OOXML 提取纯文本预览，超限或解析失败时回退为下载提示。
+        if (!getOfficePreviewExtension(target.attachmentName || target.attachmentPath)) {
+          return json(res, 415, { message: '该附件类型不支持在线预览' });
+        }
+        const stat = fs.statSync(target.attachmentPath);
+        if (stat.size > officePreviewMaxInputBytes) {
+          return json(res, 415, { message: '该附件过大，不支持在线预览，请下载后查看' });
+        }
+        const previewText = buildOfficePreviewText(fs.readFileSync(target.attachmentPath), target.attachmentName || target.attachmentPath);
+        if (!previewText) return json(res, 415, { message: '该附件暂无法解析预览，请下载后查看' });
+        officePreviewBuffer = Buffer.from(previewText, 'utf8');
+      }
+      appendAuditLog(db, user, inlinePreview ? 'preview' : 'access', 'document', docId, `${inlinePreview ? '预览' : '下载'}资料附件 ${target.title}`, target.projectId);
       await writeDb(db);
+      if (officePreviewBuffer) {
+        res.writeHead(200, buildSecurityHeaders({
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Content-Disposition': buildAttachmentDisposition(target.attachmentName, true),
+          'Content-Length': officePreviewBuffer.length
+        }));
+        return res.end(officePreviewBuffer);
+      }
       res.writeHead(200, buildSecurityHeaders({
-        'Content-Type': 'application/octet-stream',
-        'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(target.attachmentName || 'download')}`,
+        'Content-Type': previewContentType || 'application/octet-stream',
+        'Content-Disposition': buildAttachmentDisposition(target.attachmentName, inlinePreview),
         'Content-Length': target.attachmentSize || fs.statSync(target.attachmentPath).size
       }));
       const stream = fs.createReadStream(target.attachmentPath);
@@ -15918,10 +16160,35 @@ const requestHandler = async (req, res) => {
       if (!attachment || typeof attachment !== 'object') return json(res, 404, { message: '附件不存在' });
       const filename = attachment.name || 'attachment';
       const inline = decodeAttachmentDataUrl(attachment.dataUrl);
+      const inlinePreview = reqUrl.searchParams.get('inline') === '1';
+      const previewContentType = inlinePreview
+        ? resolveAttachmentPreviewContentType(attachment.mimeType, filename)
+        : '';
+      if (inlinePreview && !previewContentType) {
+        if (!getOfficePreviewExtension(filename)) {
+          return json(res, 415, { message: '该附件类型不支持在线预览' });
+        }
+        let officeBuffer = null;
+        if (attachment.storagePath && isInspectionAttachmentPathSafe(attachment.storagePath) && fs.existsSync(attachment.storagePath)) {
+          const stat = fs.statSync(attachment.storagePath);
+          if (stat.size <= officePreviewMaxInputBytes) officeBuffer = fs.readFileSync(attachment.storagePath);
+        } else if (inline) {
+          officeBuffer = inline.buffer;
+        }
+        const previewText = officeBuffer ? buildOfficePreviewText(officeBuffer, filename) : '';
+        if (!previewText) return json(res, 415, { message: '该附件暂无法解析预览，请下载后查看' });
+        const previewBuffer = Buffer.from(previewText, 'utf8');
+        res.writeHead(200, buildSecurityHeaders({
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Content-Disposition': buildAttachmentDisposition(filename, true),
+          'Content-Length': previewBuffer.length
+        }));
+        return res.end(previewBuffer);
+      }
       if (attachment.storagePath && isInspectionAttachmentPathSafe(attachment.storagePath) && fs.existsSync(attachment.storagePath)) {
         res.writeHead(200, buildSecurityHeaders({
-          'Content-Type': attachment.mimeType || 'application/octet-stream',
-          'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`,
+          'Content-Type': previewContentType || attachment.mimeType || 'application/octet-stream',
+          'Content-Disposition': buildAttachmentDisposition(filename, inlinePreview),
           'Content-Length': fs.statSync(attachment.storagePath).size
         }));
         const stream = fs.createReadStream(attachment.storagePath);
@@ -15930,8 +16197,8 @@ const requestHandler = async (req, res) => {
       }
       if (inline) {
         res.writeHead(200, buildSecurityHeaders({
-          'Content-Type': attachment.mimeType || inline.mimeType || 'application/octet-stream',
-          'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`,
+          'Content-Type': previewContentType || attachment.mimeType || inline.mimeType || 'application/octet-stream',
+          'Content-Disposition': buildAttachmentDisposition(filename, inlinePreview),
           'Content-Length': inline.buffer.length
         }));
         return res.end(inline.buffer);

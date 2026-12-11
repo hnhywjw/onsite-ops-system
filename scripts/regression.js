@@ -4,6 +4,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const zlib = require('zlib');
 const { execFileSync } = require('child_process');
 const base = process.env.BASE_URL || `http://localhost:${process.env.PORT || 3000}`;
 const httpsTestCert = `-----BEGIN CERTIFICATE-----
@@ -64,6 +65,45 @@ function withCsrf(headers = {}, method = 'GET') {
   const cookie = result.cookie || result.Cookie;
   if (unsafe && cookie && csrfByCookie.has(cookie)) result['X-CSRF-Token'] = csrfByCookie.get(cookie);
   return result;
+}
+
+// 构造仅含单个文件的存储模式 ZIP，用于验证服务端 DOCX 预览解析；不引入第三方压缩库。
+function buildSingleEntryZip(name, content) {
+  const nameBuffer = Buffer.from(name, 'utf8');
+  const dataBuffer = Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8');
+  const crc = zlib.crc32 ? zlib.crc32(dataBuffer) : (() => {
+    let value = 0xffffffff;
+    for (const byte of dataBuffer) {
+      value ^= byte;
+      for (let i = 0; i < 8; i += 1) value = (value >>> 1) ^ (0xedb88320 & -(value & 1));
+    }
+    return (value ^ 0xffffffff) >>> 0;
+  })();
+  const localHeader = Buffer.alloc(30);
+  localHeader.writeUInt32LE(0x04034b50, 0);
+  localHeader.writeUInt16LE(20, 4);
+  localHeader.writeUInt32LE(crc, 14);
+  localHeader.writeUInt32LE(dataBuffer.length, 18);
+  localHeader.writeUInt32LE(dataBuffer.length, 22);
+  localHeader.writeUInt16LE(nameBuffer.length, 26);
+  const centralHeader = Buffer.alloc(46);
+  centralHeader.writeUInt32LE(0x02014b50, 0);
+  centralHeader.writeUInt16LE(20, 4);
+  centralHeader.writeUInt16LE(20, 6);
+  centralHeader.writeUInt32LE(crc, 16);
+  centralHeader.writeUInt32LE(dataBuffer.length, 20);
+  centralHeader.writeUInt32LE(dataBuffer.length, 24);
+  centralHeader.writeUInt16LE(nameBuffer.length, 28);
+  centralHeader.writeUInt32LE(0, 42);
+  const centralOffset = localHeader.length + nameBuffer.length + dataBuffer.length;
+  const centralDirectory = Buffer.concat([centralHeader, nameBuffer]);
+  const endRecord = Buffer.alloc(22);
+  endRecord.writeUInt32LE(0x06054b50, 0);
+  endRecord.writeUInt16LE(1, 8);
+  endRecord.writeUInt16LE(1, 10);
+  endRecord.writeUInt32LE(centralDirectory.length, 12);
+  endRecord.writeUInt32LE(centralOffset, 16);
+  return Buffer.concat([localHeader, nameBuffer, dataBuffer, centralDirectory, endRecord]);
 }
 
 function formatDateKey(date) {
@@ -1149,6 +1189,9 @@ async function main() {
   // 现场取证图应落盘后可通过下载接口取回原始字节。
   const downloadedLogAttachment = await request(savedAttachment.downloadUrl, { headers: { cookie: engineerCookie }, captureBytes: true });
   assert(downloadedLogAttachment.status === 200 && downloadedLogAttachment.bytes?.length > 0, '日志附件下载失败');
+  assert(/^\/api\/logs\/[^/]+\/attachments\/[^/]+\?inline=1$/.test(savedAttachment.previewUrl || ''), '日志附件应返回预览地址');
+  const previewLogAttachment = await request(savedAttachment.previewUrl, { headers: { cookie: engineerCookie } });
+  assert(previewLogAttachment.status === 200 && /^inline;/.test(previewLogAttachment.headers['content-disposition'] || '') && String(previewLogAttachment.headers['content-type'] || '').startsWith('image/png'), '日志图片附件应支持内联预览');
   const invalidAttachmentType = await request('/api/logs', {
     method: 'POST',
     headers: { cookie: engineerCookie, 'Content-Type': 'application/json' },
@@ -2022,6 +2065,9 @@ async function main() {
   assert(execution.data.attachment && !execution.data.attachment.dataUrl && /^\/api\/inspection-executions\/[^/]+\/attachment$/.test(execution.data.attachment.downloadUrl || ''), '巡检附件应只保存磁盘引用并返回下载地址');
   const downloadedInspectionAttachment = await request(execution.data.attachment.downloadUrl, { headers: { cookie }, captureBytes: true });
   assert(downloadedInspectionAttachment.status === 200 && downloadedInspectionAttachment.bytes?.length > 0, '巡检附件下载失败');
+  assert(/^\/api\/inspection-executions\/[^/]+\/attachment\?inline=1$/.test(execution.data.attachment.previewUrl || ''), '巡检图片附件应返回预览地址');
+  const previewInspectionImage = await request(execution.data.attachment.previewUrl, { headers: { cookie } });
+  assert(previewInspectionImage.status === 200 && /^inline;/.test(previewInspectionImage.headers['content-disposition'] || '') && String(previewInspectionImage.headers['content-type'] || '').startsWith('image/png'), '巡检图片附件应支持内联预览');
   // 单文件上限已提升到 100MB：12MB 附件必须被接受并落盘，旧 10MB 限制不再生效。
   const largeInspectionPayload = Buffer.alloc(12 * 1024 * 1024, 7).toString('base64');
   const largeExecution = await request('/api/inspection-executions', {
@@ -2035,8 +2081,31 @@ async function main() {
   assert(largeExecution.status === 201 && largeExecution.data.attachment?.downloadUrl, `12MB 巡检附件应被接受: ${largeExecution.status} ${JSON.stringify(largeExecution.data).slice(0, 200)}`);
   const downloadedLargeInspection = await request(largeExecution.data.attachment.downloadUrl, { headers: { cookie }, captureBytes: true });
   assert(downloadedLargeInspection.status === 200 && downloadedLargeInspection.bytes?.length === 12 * 1024 * 1024, '大附件下载字节数不一致');
+  assert(/^\/api\/inspection-executions\/[^/]+\/attachment\?inline=1$/.test(largeExecution.data.attachment.previewUrl || ''), '巡检附件应返回预览地址');
+  const previewLargeInspection = await request(largeExecution.data.attachment.previewUrl, { headers: { cookie } });
+  assert(previewLargeInspection.status === 415, '非图片/PDF 的巡检附件内联预览应返回 415');
   const deleteLargeExecution = await request(`/api/inspection-executions/${largeExecution.data.id}`, { method: 'DELETE', headers: { cookie } });
   assert(deleteLargeExecution.status === 200, '清理大附件巡检执行记录失败');
+  // 巡检允许 Word 附件：DOCX 在线预览应解析出正文文本。
+  const inspectionDocxXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>巡检DOCX预览内容</w:t></w:r></w:p></w:body></w:document>';
+  const inspectionDocxExecution = await request('/api/inspection-executions', {
+    method: 'POST',
+    headers: { cookie, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      planId: plan.data.id, executedAt: '2026-06-19T15:00', executor: 'admin', result: '正常', checklist: 'Word 附件检查',
+      attachment: {
+        id: 'regressionInspectionDocx',
+        name: '巡检报告.docx',
+        mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        dataUrl: `data:application/vnd.openxmlformats-officedocument.wordprocessingml.document;base64,${buildSingleEntryZip('word/document.xml', inspectionDocxXml).toString('base64')}`
+      }
+    })
+  });
+  assert(inspectionDocxExecution.status === 201 && inspectionDocxExecution.data.attachment?.previewUrl, '巡检 Word 附件应创建成功并返回预览地址');
+  const previewInspectionDocx = await request(inspectionDocxExecution.data.attachment.previewUrl, { headers: { cookie } });
+  assert(previewInspectionDocx.status === 200 && String(previewInspectionDocx.data).includes('巡检DOCX预览内容'), '巡检 DOCX 附件预览未解析出正文');
+  const deleteInspectionDocx = await request(`/api/inspection-executions/${inspectionDocxExecution.data.id}`, { method: 'DELETE', headers: { cookie } });
+  assert(deleteInspectionDocx.status === 200, '清理巡检 DOCX 附件记录失败');
   // 计划的下次巡检日必须保留真实值，不能被滚动到未来（否则首页逾期统计恒为 0）
   const plansAfterExecution = await request('/api/inspection-plans', { headers: { cookie } });
   const refreshedPlan = (plansAfterExecution.data.data || []).find(item => item.id === plan.data.id);
@@ -2731,6 +2800,35 @@ async function main() {
   assert(downloadQueryDenied.status === 403, 'query token 应拒绝下载');
   const downloadOk = await fetch(base + `/api/documents/${docId2}/download`, { headers: { cookie, 'X-Document-Access-Token': verifyPwd2.data.token } });
   assert(downloadOk.status === 200, '正确 token 下载失败');
+  // 资料附件支持在线预览：pdf 返回 inline，且 Content-Type 为 application/pdf。
+  const previewDoc = await fetch(base + `/api/documents/${docId2}/download?inline=1`, { headers: { cookie, 'X-Document-Access-Token': verifyPwd2.data.token } });
+  assert(previewDoc.status === 200, '资料附件内联预览失败');
+  assert(/^inline;/.test(previewDoc.headers.get('content-disposition') || ''), '资料附件预览应返回 inline 处置');
+  assert(String(previewDoc.headers.get('content-type') || '').startsWith('application/pdf'), '资料 PDF 预览 Content-Type 不正确');
+  const previewDocWithoutToken = await fetch(base + `/api/documents/${docId2}/download?inline=1`, { headers: { cookie } });
+  assert(previewDocWithoutToken.status === 403, '预览也应校验资料访问密码');
+  // 资料 Office 附件在线预览：上传 DOCX，inline 预览应解析出正文文本。
+  const docxXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>回归DOCX预览内容</w:t></w:r></w:p></w:body></w:document>';
+  const docForm3 = new FormData();
+  docForm3.append('projectId', projectId);
+  docForm3.append('type', 'proposal');
+  docForm3.append('title', '回归DOCX预览');
+  docForm3.append('attachment', new Blob([buildSingleEntryZip('word/document.xml', docxXml)], { type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' }), 'preview.docx');
+  docForm3.append('accessPassword', 'DocPass789');
+  const createDoc3 = await fetch(base + '/api/documents', { method: 'POST', headers: withCsrf({ cookie }, 'POST'), body: docForm3 });
+  const doc3Data = await createDoc3.json();
+  assert(createDoc3.status === 200 || createDoc3.status === 201, `创建 DOCX 资料失败: ${doc3Data.message || createDoc3.status}`);
+  const verifyPwd3 = await request(`/api/documents/${doc3Data.id}/verify-password`, {
+    method: 'POST', headers: { cookie, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ password: 'DocPass789' })
+  });
+  assert(verifyPwd3.status === 200 && verifyPwd3.data.token, 'DOCX 资料密码验证失败');
+  const previewDocx = await fetch(base + `/api/documents/${doc3Data.id}/download?inline=1`, { headers: { cookie, 'X-Document-Access-Token': verifyPwd3.data.token } });
+  const previewDocxText = await previewDocx.text();
+  assert(previewDocx.status === 200 && String(previewDocx.headers.get('content-type') || '').startsWith('text/plain'), 'DOCX 预览应返回纯文本');
+  assert(previewDocxText.includes('回归DOCX预览内容'), 'DOCX 预览未解析出正文');
+  const delDoc3 = await request(`/api/documents/${doc3Data.id}`, { method: 'DELETE', headers: { cookie } });
+  assert(delDoc3.status === 200, '清理 DOCX 资料失败');
 
   const docUpdateForm = new FormData();
   docUpdateForm.append('type', 'device');

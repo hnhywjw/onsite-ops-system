@@ -115,6 +115,7 @@
 - 告警升级与报告推送：`escalateStaleMonitorAlerts()` 以 `escalatedAt` 幂等升级超时告警；`runServiceReportAutoPush()` 按 `lastServiceReportAutoPushDate` 每日去重发起上月签收。
 - SNMP v3：`createAssetSnmpClient()` 按 `snmpVersion` 分派，v3 走 `net-snmp` USM，密码以 `enc:` 加密且接口不回显。
 - 被动告警：`startPassiveMonitorListeners()` 监听 SNMP Trap/Syslog UDP，按源地址匹配资产后复用主动告警生命周期，事件不改变拓扑在线状态。
+- 附件在线预览：资料、巡检、日志附件下载接口支持 `?inline=1`，图片/PDF/文本直接内联返回，DOCX/XLSX/PPTX 由 `buildOfficePreviewText()` 解析 OOXML 提取纯文本后以 `text/plain` 返回；其余类型返回 415 并保持强制下载；前端统一使用 `openAttachmentPreview()` 弹窗渲染，CSP `frame-src` 放开同源与 `blob:` 以支持 PDF。
 
 ## 运行时数据流
 
